@@ -41,9 +41,9 @@ class DataPreprocessor:
             DataFrame with missing values handled
         """
         if method == "ffill":
-            return df.fillna(method="ffill")
+            return df.ffill()
         elif method == "bfill":
-            return df.fillna(method="bfill")
+            return df.bfill()
         elif method == "drop":
             return df.dropna()
         elif method == "interpolate":

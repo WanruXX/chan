@@ -108,8 +108,8 @@ class EconomyDataLoader:
                 merged_df = merged_df.join(df, how="outer")
         
         # Forward fill missing values
-        merged_df = merged_df.fillna(method="ffill")
-        merged_df = merged_df.fillna(method="bfill")
+        merged_df = merged_df.ffill()
+        merged_df = merged_df.bfill()
         
         return merged_df
     
