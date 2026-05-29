@@ -2,110 +2,110 @@
 
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import Tuple
 
 
 @dataclass
 class Config:
-    """
-    Configuration class for the Chan quantitative analysis framework.
+    macd_s_param: Tuple[int, int, int] = (8, 17, 9)
+    macd_l_param: Tuple[int, int, int] = (24, 50, 27)
+    macd_q_param: Tuple[int, int, int] = (72, 150, 81)
+
+    volume_scalar: float = 1e6
+
+    gate_host: str = "https://api.gateio.ws"
+    gate_prefix: str = "/api/v4"
+    gate_settle: str = "usdt"
+    gate_contract: str = "ETH_USDT"
+    gate_kline_interval: str = "1m"
+    gate_kline_limit: int = 5
+    gate_init_kline_limit: int = 1440
+    daily_refresh_interval_minutes: int = 1440
+    daily_refresh_retain_kline_limit: int = 1440
+    sync_retry_interval_seconds: int = 2
+    sync_holding_retry_seconds: int = 60
+    sync_resync_extra_kline_limit: int = 1440
+    gate_api_key_env: str = "GATE_API_KEY"
+    gate_api_secret_env: str = "GATE_API_SECRET"
+    gate_account_balance_field: str = "total"
+    gate_entry_balance_fraction: float = 0.10
+    gate_leverage: int = 10
+    gate_market_order_slip_ratio: str = "0.03"
+    gate_pos_margin_mode: str = "isolated"
+    gate_contract_multiplier: float = 1.0
+    gate_min_order_size: int = 1
+    gate_order_text_prefix: str = "t-chan-live"
+    gate_order_status_check_interval_seconds: int = 30
+    gate_stop_loss_finish_reasons: Tuple[str, ...] = ("stop_loss", "stopped", "tpsl", "tp_sl")
+    log_dir: str = os.path.join("chan", "logs")
+    runtime_log_file: str = "runtime.log"
+    error_log_file: str = "error.log"
+    log_level: str = "INFO"
     
-    Contains settings for data loading, model training, and analysis.
-    """
-    
-    # Data settings
-    symbols: List[str] = field(default_factory=lambda: ["AAPL", "GOOGL", "MSFT"])
-    start_date: str = "2020-01-01"
-    end_date: str = "2023-12-31"
-    sequence_length: int = 60
-    
-    # Economic indicators (FRED codes)
-    economic_indicators: List[str] = field(
-        default_factory=lambda: ["GDP", "UNRATE", "CPIAUCSL", "DFF"]
+    model_pkl_path: dict = field(
+        default_factory=lambda: {
+            "t1_t3": {
+                "if_succ": os.path.join("models", "checkpoints", "t1_t3_[if_succ]_8_cse_mtl_fullfusion.pkl"),
+                "if_succ_flip": os.path.join("models", "checkpoints", "t1_t3_[if_succ_flip]_8_cse_baseline.pkl"),
+                "sig_succ": os.path.join("models", "checkpoints", "t1_t3_[sig_succ]_8_cse.pkl"),
+                "big_fail": os.path.join("models", "checkpoints", "t1_t3_[big_fail]_8_cse.pkl"),
+            },
+            "t3_t3": {
+                "if_succ": os.path.join("models", "checkpoints", "t3_t3_[if_succ]_8_cse_mtl_fullfusion.pkl"),
+                "if_succ_flip": os.path.join("models", "checkpoints", "t3_t3_[if_succ_flip]_8_cse_baseline.pkl"),
+                "sig_succ": os.path.join("models", "checkpoints", "t3_t3_[sig_succ]_8_cse.pkl"),
+                "big_fail": os.path.join("models", "checkpoints", "t3_t3_[big_fail]_8_cse.pkl"),
+            },
+            "t3_t1": {
+                "if_succ": os.path.join("models", "checkpoints", "t3_t1_[if_succ]_8_cse_mtl_fullfusion.pkl"),
+                "if_succ_flip": os.path.join("models", "checkpoints", "t3_t1_[if_succ_flip]_8_cse_baseline.pkl"),
+                "sig_succ": os.path.join("models", "checkpoints", "t3_t1_[sig_succ]_8_cse.pkl"),
+                "big_fail": os.path.join("models", "checkpoints", "t3_t1_[big_fail]_8_cse.pkl"),
+            },
+        }
+    )
+
+    stop_loss_threshold: float = 0.01
+    take_profit_threshold: float = 0.01
+    max_holding_minutes: int = 60
+
+    enter_threshold: dict = field(
+        default_factory=lambda: {
+            "t1_t3": {
+                "if_succ": 0.76,
+                "if_succ_flip": 0.3322,
+                "sig_succ": 0.4,
+                "big_fail": 0.3282,
+            },
+            "t3_t3": {
+                "if_succ": 0.93,
+                "if_succ_flip": 0.3352,
+                "sig_succ": 0.53,
+                "big_fail": 0.3334,
+            },
+            "t3_t1": None,
+        }
     )
     
-    # Model settings
-    model_type: str = "lstm"  # 'lstm' or 'transformer'
-    hidden_size: int = 128
-    num_layers: int = 2
-    dropout: float = 0.2
-    
-    # Transformer specific
-    d_model: int = 128
-    nhead: int = 8
-    dim_feedforward: int = 512
-    
-    # Training settings
-    batch_size: int = 32
-    learning_rate: float = 0.001
-    num_epochs: int = 100
-    early_stopping_patience: int = 10
-    
-    # Data split
-    test_size: float = 0.2
-    validation_size: float = 0.1
-    
-    # Feature engineering
-    scaling_method: str = "standard"  # 'standard' or 'minmax'
-    use_technical_indicators: bool = True
-    
-    # Paths
-    data_dir: str = "data"
-    model_dir: str = "models"
-    results_dir: str = "results"
-    
-    # Device
-    device: str = "cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu"
-    
-    def __post_init__(self):
-        """Create directories if they don't exist."""
-        os.makedirs(self.data_dir, exist_ok=True)
-        os.makedirs(self.model_dir, exist_ok=True)
-        os.makedirs(self.results_dir, exist_ok=True)
-    
-    @classmethod
-    def from_dict(cls, config_dict: dict) -> "Config":
-        """
-        Create a Config object from a dictionary.
-        
-        Args:
-            config_dict: Dictionary with configuration parameters
-            
-        Returns:
-            Config object
-        """
-        return cls(**config_dict)
-    
-    def to_dict(self) -> dict:
-        """
-        Convert Config object to dictionary.
-        
-        Returns:
-            Dictionary with configuration parameters
-        """
-        return {
-            "symbols": self.symbols,
-            "start_date": self.start_date,
-            "end_date": self.end_date,
-            "sequence_length": self.sequence_length,
-            "economic_indicators": self.economic_indicators,
-            "model_type": self.model_type,
-            "hidden_size": self.hidden_size,
-            "num_layers": self.num_layers,
-            "dropout": self.dropout,
-            "d_model": self.d_model,
-            "nhead": self.nhead,
-            "dim_feedforward": self.dim_feedforward,
-            "batch_size": self.batch_size,
-            "learning_rate": self.learning_rate,
-            "num_epochs": self.num_epochs,
-            "early_stopping_patience": self.early_stopping_patience,
-            "test_size": self.test_size,
-            "validation_size": self.validation_size,
-            "scaling_method": self.scaling_method,
-            "use_technical_indicators": self.use_technical_indicators,
-            "data_dir": self.data_dir,
-            "model_dir": self.model_dir,
-            "results_dir": self.results_dir,
-            "device": self.device,
+    stop_loss_thresholds: dict = field(
+        default_factory=lambda: {
+            "t1_t3": {
+                "if_succ": 0.3326,
+                "if_succ_flip": 0.3322,
+                "sig_succ": 0.3269,
+                "big_fail": 0.3282,
+            },
+            "t3_t3": {
+                "if_succ": 0.3363,
+                "if_succ_flip": 0.3352,
+                "sig_succ": 0.3297,
+                "big_fail": 0.3334,
+            },
+            "t3_t1": {
+                "if_succ": 0.3389,
+                "if_succ_flip": 0.3356,
+                "sig_succ": 0.3312,
+                "big_fail": 0.3333,
+            },
         }
+    )

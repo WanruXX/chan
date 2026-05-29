@@ -1,0 +1,258 @@
+"""Gate.io REST adapter used by the live trading executor."""
+
+import hashlib
+import hmac
+import json
+import os
+import time
+from decimal import Decimal, ROUND_DOWN
+from pathlib import Path
+from urllib.parse import urlencode
+
+import requests
+
+from chan.config.settings import Config
+from chan.trading_executor import TradeDecision
+from chan.utils.utilities import TradeStatus
+
+
+def _load_dotenv_if_present(path=None):
+    env_path = Path(path) if path is not None else Path.cwd() / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+class GateIoFuturesRestApi:
+    def __init__(self, cfg: Config, logger=None, session=None, api_key=None, api_secret=None):
+        self.cfg = cfg
+        self.logger = logger
+        self.session = session or requests.Session()
+        _load_dotenv_if_present()
+        self.api_key = api_key or os.environ.get(cfg.gate_api_key_env)
+        self.api_secret = api_secret or os.environ.get(cfg.gate_api_secret_env)
+        self._contract_spec = None
+        self.headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+
+    def get_kline_data(self, limit=None):
+        url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/candlesticks"
+        params = {
+            "contract": self.cfg.gate_contract,
+            "interval": self.cfg.gate_kline_interval,
+            "limit": limit or self.cfg.gate_kline_limit,
+        }
+        response = self.session.get(url, params=params, headers=self.headers, timeout=10)
+        response.raise_for_status()
+        klines = response.json()
+        if not isinstance(klines, list):
+            raise ValueError(f"Unexpected Gate.io kline response: {klines!r}")
+        return sorted((self._normalize_kline(entry) for entry in klines), key=lambda entry: entry["t"])
+
+    def get_futures_account(self):
+        return self._private_request("GET", f"/futures/{self.cfg.gate_settle}/accounts")
+
+    def get_futures_order(self, order_id):
+        return self._private_request("GET", f"/futures/{self.cfg.gate_settle}/orders/{order_id}")
+
+    def get_futures_position(self):
+        positions = self._private_request(
+            "GET",
+            f"/futures/{self.cfg.gate_settle}/positions",
+            params={"holding": "true"},
+        )
+        if isinstance(positions, list):
+            return next((position for position in positions if position.get("contract") == self.cfg.gate_contract), None)
+        if isinstance(positions, dict) and positions.get("contract") == self.cfg.gate_contract:
+            return positions
+        return None
+
+    def enter_long(self, decision: TradeDecision):
+        return self._enter_position(TradeStatus.LONG, decision)
+
+    def enter_short(self, decision: TradeDecision):
+        return self._enter_position(TradeStatus.SHORT, decision)
+
+    def close_long(self, decision: TradeDecision):
+        return self._close_position("close_long", decision)
+
+    def close_short(self, decision: TradeDecision):
+        return self._close_position("close_short", decision)
+
+    def _enter_position(self, trade_status: TradeStatus, decision: TradeDecision):
+        if decision.stop_loss_price is None:
+            raise ValueError("Cannot enter Gate.io order without a stop_loss_price on the trade decision.")
+
+        self._set_leverage()
+        account = None if decision.account_balance is not None else self.get_futures_account()
+        mark_price = self._get_mark_price()
+        size = self._calculate_order_size(account, mark_price, trade_status, account_balance=decision.account_balance)
+        payload = {
+            "contract": self.cfg.gate_contract,
+            "size": str(size),
+            "price": "0",
+            "tif": "ioc",
+            "text": self._build_order_text(decision),
+            "market_order_slip_ratio": self.cfg.gate_market_order_slip_ratio,
+            "pos_margin_mode": self.cfg.gate_pos_margin_mode,
+            "tpsl_sl_trigger_price": self._format_decimal(decision.stop_loss_price),
+        }
+        order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
+        if self.logger is not None:
+            self.logger.info(
+                "Gate.io market %s order submitted: contract=%s size=%s mark=%s sl=%s order_id=%s",
+                trade_status.name,
+                self.cfg.gate_contract,
+                size,
+                mark_price,
+                payload["tpsl_sl_trigger_price"],
+                order.get("id") if isinstance(order, dict) else None,
+            )
+        return order
+
+    def _close_position(self, auto_size, decision: TradeDecision):
+        payload = {
+            "contract": self.cfg.gate_contract,
+            "size": "0",
+            "price": "0",
+            "close": True,
+            "reduce_only": True,
+            "auto_size": auto_size,
+            "tif": "ioc",
+            "text": self._build_order_text(decision),
+            "market_order_slip_ratio": self.cfg.gate_market_order_slip_ratio,
+            "pos_margin_mode": self.cfg.gate_pos_margin_mode,
+        }
+        order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
+        if self.logger is not None:
+            self.logger.info(
+                "Gate.io close order submitted: contract=%s auto_size=%s order_id=%s",
+                self.cfg.gate_contract,
+                auto_size,
+                order.get("id") if isinstance(order, dict) else None,
+            )
+        return order
+
+    def _private_request(self, method, path, params=None, json_body=None):
+        if not self.api_key or not self.api_secret:
+            raise RuntimeError(
+                f"Gate.io credentials are required. Set {self.cfg.gate_api_key_env} and {self.cfg.gate_api_secret_env}."
+            )
+        method = method.upper()
+        query_param = urlencode(params or {})
+        body = "" if json_body is None else json.dumps(json_body, separators=(",", ":"))
+        request_path = self.cfg.gate_prefix + path
+        headers = dict(self.headers)
+        headers.update(self._gen_sign(method, request_path, query_param, body))
+        response = self.session.request(
+            method,
+            self.cfg.gate_host + request_path,
+            params=params,
+            data=body if body else None,
+            headers=headers,
+            timeout=10,
+        )
+        response.raise_for_status()
+        if not response.content:
+            return None
+        return response.json()
+
+    def _gen_sign(self, method, request_path, query_param="", body=""):
+        if self.api_key is None or self.api_secret is None:
+            raise RuntimeError("Gate.io credentials are required before signing a private request.")
+        api_key = self.api_key
+        api_secret = self.api_secret
+        body_hash = hashlib.sha512(body.encode("utf-8")).hexdigest()
+        timestamp = str(time.time())
+        sign_string = "\n".join([method, request_path, query_param, body_hash, timestamp])
+        signature = hmac.new(
+            api_secret.encode("utf-8"),
+            sign_string.encode("utf-8"),
+            hashlib.sha512,
+        ).hexdigest()
+        return {"KEY": api_key, "Timestamp": timestamp, "SIGN": signature}
+
+    def _set_leverage(self):
+        return self._private_request(
+            "POST",
+            f"/futures/{self.cfg.gate_settle}/positions/{self.cfg.gate_contract}/leverage",
+            params={"leverage": self.cfg.gate_leverage},
+        )
+
+    def _get_mark_price(self):
+        url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/tickers"
+        response = self.session.get(url, params={"contract": self.cfg.gate_contract}, headers=self.headers, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        ticker = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(ticker, dict):
+            raise ValueError(f"Unexpected Gate.io ticker response: {payload!r}")
+        price = ticker.get("mark_price") or ticker.get("last") or ticker.get("index_price")
+        if price is None:
+            raise ValueError(f"Gate.io ticker response does not contain a usable price: {ticker!r}")
+        return Decimal(str(price))
+
+    def _get_contract_spec(self):
+        if self._contract_spec is not None:
+            return self._contract_spec
+        url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/contracts/{self.cfg.gate_contract}"
+        response = self.session.get(url, headers=self.headers, timeout=10)
+        response.raise_for_status()
+        spec = response.json()
+        if not isinstance(spec, dict):
+            raise ValueError(f"Unexpected Gate.io contract response: {spec!r}")
+        self._contract_spec = spec
+        return spec
+
+    def _calculate_order_size(self, account, mark_price: Decimal, trade_status: TradeStatus, account_balance=None):
+        balance = Decimal(str(account_balance)) if account_balance is not None else Decimal(str(account[self.cfg.gate_account_balance_field]))
+        contract_spec = self._get_contract_spec()
+        multiplier = Decimal(str(contract_spec.get("quanto_multiplier", self.cfg.gate_contract_multiplier)))
+        min_size = int(contract_spec.get("order_size_min", self.cfg.gate_min_order_size))
+        notional = balance * Decimal(str(self.cfg.gate_entry_balance_fraction)) * Decimal(str(self.cfg.gate_leverage))
+        unsigned_size = int((notional / (mark_price * multiplier)).to_integral_value(rounding=ROUND_DOWN))
+        if unsigned_size < min_size:
+            raise ValueError(
+                f"Calculated order size {unsigned_size} is below Gate.io minimum {min_size} for {self.cfg.gate_contract}."
+            )
+        return unsigned_size if trade_status == TradeStatus.LONG else -unsigned_size
+
+    def _build_order_text(self, decision: TradeDecision):
+        transition = decision.transition_type or "unknown"
+        timestamp = int(time.time())
+        return f"{self.cfg.gate_order_text_prefix}-{transition}-{timestamp}"
+
+    def _format_decimal(self, value):
+        return format(Decimal(str(value)).normalize(), "f")
+
+    def _normalize_kline(self, entry):
+        if isinstance(entry, dict):
+            return {
+                "t": int(entry["t"]),
+                "v": entry["v"],
+                "c": entry["c"],
+                "h": entry["h"],
+                "l": entry["l"],
+                "o": entry.get("o", entry["c"]),
+            }
+        if isinstance(entry, (list, tuple)) and len(entry) >= 6:
+            return {
+                "t": int(entry[0]),
+                "v": entry[1],
+                "c": entry[2],
+                "h": entry[3],
+                "l": entry[4],
+                "o": entry[5],
+            }
+        raise ValueError(f"Unsupported Gate.io kline entry: {entry!r}")
+
