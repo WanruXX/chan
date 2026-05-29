@@ -1,0 +1,111 @@
+# AWS EC2 Quickstart
+
+These notes cover the practical AWS Console and SSH steps used to deploy this terminal app on Ubuntu EC2.
+
+## Launching The Instance
+
+Use `EC2 -> Launch instance` with these settings:
+
+- AMI: Ubuntu Server 22.04 or 24.04
+- Instance type: `t3.small` to start, `t3.medium` if the model memory footprint is higher
+- Storage: at least `20 GB` gp3
+- Key pair: create or select an existing `.pem` key
+- Security group inbound rule: `SSH`, `TCP`, port `22`, source `My IP`
+
+This app is a background terminal service. It does not need HTTP or HTTPS ports open.
+
+## Port 22 And SSH
+
+Keep SSH on port `22` unless there is a concrete reason to change it.
+
+- Port `22` is the standard SSH port and is the simplest option
+- Restricting the source IP matters more than changing the port number
+- Changing SSH to `20022` is optional and can break the AWS browser-based EC2 Instance Connect flow
+- If you want to remove inbound SSH entirely later, use AWS Systems Manager Session Manager instead
+
+To confirm your current public IP from Windows PowerShell:
+
+```powershell
+(Invoke-RestMethod "https://checkip.amazonaws.com").Trim()
+```
+
+The security group source for port `22` should match that public IP.
+
+## Connecting From Windows With A PEM Key
+
+Use PowerShell and the built-in SSH client:
+
+```powershell
+ssh -i "C:\Users\YOUR_USER\Downloads\your-key.pem" ubuntu@YOUR_EC2_PUBLIC_IP
+```
+
+Example:
+
+```powershell
+ssh -i "C:\Users\15357\Downloads\myawskey.pem" ubuntu@56.228.8.46
+```
+
+For Ubuntu AMIs, the username is usually `ubuntu`.
+
+If Windows complains about key permissions, run:
+
+```powershell
+icacls "C:\Users\15357\Downloads\myawskey.pem" /inheritance:r
+icacls "C:\Users\15357\Downloads\myawskey.pem" /grant:r "$($env:USERNAME):(R)"
+```
+
+For connection debugging:
+
+```powershell
+ssh -vvv -i "C:\Users\15357\Downloads\myawskey.pem" ubuntu@56.228.8.46
+```
+
+Common meanings:
+
+- `Connection timed out`: security group, subnet routing, or missing public IP
+- `Permission denied (publickey)`: wrong username or wrong key pair
+- `Connection refused`: SSH service on the instance is not accepting connections
+
+## Deploying The App On The Instance
+
+After SSH works, run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WanruXX/chan/main/deploy/setup_ec2_ubuntu.sh -o setup_ec2_ubuntu.sh
+chmod +x setup_ec2_ubuntu.sh
+./setup_ec2_ubuntu.sh
+```
+
+Then create the runtime environment file:
+
+```bash
+sudo tee /opt/chan/.env > /dev/null <<'EOF'
+GATE_API_KEY=your_live_key
+GATE_API_SECRET=your_live_secret
+CHAN_GATE_ENV=live
+EOF
+```
+
+Then start and inspect the service:
+
+```bash
+sudo systemctl start chan-live-trader
+sudo systemctl status chan-live-trader --no-pager
+sudo journalctl -u chan-live-trader -f
+```
+
+## Do You Need To Keep SSH Open?
+
+No. The app should run as a `systemd` service.
+
+This repo includes [chan-live-trader.service](./chan-live-trader.service), which is installed by [setup_ec2_ubuntu.sh](./setup_ec2_ubuntu.sh). Once the service is enabled and started, it continues running after you close the SSH session.
+
+Useful checks after reconnecting later:
+
+```bash
+sudo systemctl is-enabled chan-live-trader
+sudo systemctl is-active chan-live-trader
+sudo systemctl status chan-live-trader --no-pager
+```
+
+You want `enabled` and `active`.
