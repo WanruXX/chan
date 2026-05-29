@@ -48,3 +48,18 @@ Gate.io demo tests use `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET`. Write-sty
 ## Deployment Notes
 
 Use environment variables or a secrets manager for credentials on AWS. Runtime logs are written under `chan/logs/`; generated log files are ignored by Git.
+
+For a basic EC2 Ubuntu deployment:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/WanruXX/chan/main/deploy/setup_ec2_ubuntu.sh -o setup_ec2_ubuntu.sh
+chmod +x setup_ec2_ubuntu.sh
+./setup_ec2_ubuntu.sh
+```
+
+Then create `/opt/chan/.env` on the instance with live Gate.io credentials and start the service:
+
+```bash
+sudo systemctl start chan-live-trader
+sudo journalctl -u chan-live-trader -f
+```
