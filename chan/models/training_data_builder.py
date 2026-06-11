@@ -115,8 +115,10 @@ def build_training_context_from_raw(cfg: RawTrainingDataConfig):
     scores_signed, top_fx_mask, bot_fx_mask, up_dir_mask, score_stop_ids, passive_stop_ids1, passive_stop_ids2 = legacy.generate_ml_fx_scores(
         drawback_tolarance=cfg.drawback_tolerance,
     )
+    short_scores_signed = legacy.generate_ml_fx_short_scores()
     legacy.set_notebook_globals(
         ML_FX_SCORES_SIGNED=scores_signed,
+        ML_FX_SHORT_SCORES_SIGNED=short_scores_signed,
         TOP_FX_MASK=top_fx_mask,
         BOT_FX_MASK=bot_fx_mask,
         UP_DIR_MASK=up_dir_mask,

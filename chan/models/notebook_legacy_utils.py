@@ -1686,6 +1686,33 @@ def generate_ml_fx_scores(drawback_tolarance=1.0):
 
     return scores_signed, top_fx_mask, bot_fx_mask, up_dir_mask_org, score_stop_ids, passive_stop_ids1, passive_stop_ids2.cpu().numpy()
 
+def generate_ml_fx_short_scores():
+    N = MACD_L.shape[0]
+    dw_s, dw_e, up_s, up_e, all_Xs = get_up_dw_X_s_e(MACD_L)
+    print("score valid range:", all_Xs[0].item(), "-", all_Xs[-1].item())
+
+    trend_bot_start = get_slice_extrema_dist(KLINE_PT[:, K_LOW], dw_s, dw_e, min_extrema=True) + dw_s
+    trend_top_start = get_slice_extrema_dist(KLINE_PT[:, K_HIGH], up_s, up_e, min_extrema=False) + up_s
+
+    top_fx_mask = get_fx_mask(MACD_L, top=True)
+    bot_fx_mask = get_fx_mask(MACD_L, top=False)
+    all_fx_indices = (top_fx_mask | bot_fx_mask).nonzero(as_tuple=True)[0]
+
+    top_fx_indices = top_fx_mask.nonzero(as_tuple=True)[0]
+    bot_fx_indices = bot_fx_mask.nonzero(as_tuple=True)[0]
+    ml_prices = torch.zeros(MACD_L.shape[0], dtype=torch.float32, device=device)
+    ml_prices[top_fx_indices] = KLINE_PT[top_fx_indices, K_HIGH]
+    ml_prices[bot_fx_indices] = KLINE_PT[bot_fx_indices, K_LOW]
+
+    scores = torch.zeros(N, dtype=torch.float32, device=device)
+    scores[all_fx_indices[:-1]] = (ml_prices[all_fx_indices[1:]] / ml_prices[all_fx_indices[:-1]] - 1.0) * 100
+    scores[:all_Xs[0]] = 0
+    scores[all_Xs[-1]:] = 0
+    
+    scores = scores * torch.sign(torch.roll(MACD_L, -1) - MACD_L)
+
+    return scores
+
 def get_dist2X_prA_interpolates(macd):
     N = macd.shape[0]
     dw_s, dw_e, up_s, up_e, all_Xs = get_up_dw_X_s_e(macd)
