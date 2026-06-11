@@ -127,7 +127,16 @@ def build_training_context_from_raw(cfg: RawTrainingDataConfig):
         passive_stop_ids2=passive_stop_ids2,
     )
     x_data, all_fx_ids = legacy.build_x_data()
-    legacy.set_notebook_globals(X_DATA=x_data, ALL_FX_IDS=all_fx_ids)
+    mask_succ = (up_dir_mask & bot_fx_mask) | ((~up_dir_mask) & top_fx_mask)
+    mask_t1 = (top_fx_mask & (macd_l < 0)) | (bot_fx_mask & (macd_l > 0))
+    mask_t3 = (top_fx_mask & (macd_l > 0)) | (bot_fx_mask & (macd_l < 0))
+    legacy.set_notebook_globals(
+        X_DATA=x_data,
+        ALL_FX_IDS=all_fx_ids,
+        MASK_SUCC=mask_succ,
+        MASK_T1=mask_t1,
+        MASK_T3=mask_t3,
+    )
     metadata = legacy.create_metadata()
     legacy.set_notebook_globals(METADATA=metadata)
 
@@ -157,6 +166,9 @@ def build_training_context_from_raw(cfg: RawTrainingDataConfig):
         "score_stop_ids": score_stop_ids,
         "passive_stop_ids1": passive_stop_ids1,
         "passive_stop_ids2": passive_stop_ids2,
+        "mask_succ": mask_succ,
+        "mask_t1": mask_t1,
+        "mask_t3": mask_t3,
         "test_start": test_start,
         "test_end": test_end,
     }
