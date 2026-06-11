@@ -18,6 +18,18 @@ def _cpu_float_tensor(values):
     return torch.as_tensor(values, dtype=torch.float32)
 
 
+def _float_tensor(values, device=None):
+    if isinstance(values, torch.Tensor):
+        return values.detach().to(device=device, dtype=torch.float32)
+    return torch.as_tensor(values, dtype=torch.float32, device=device)
+
+
+def _float_numpy(values):
+    if isinstance(values, torch.Tensor):
+        return values.detach().cpu().numpy().astype(np.float32)
+    return np.asarray(values, dtype=np.float32)
+
+
 def _coerce_ft(value):
     if isinstance(value, Ft):
         return value
@@ -29,12 +41,13 @@ def _coerce_ft(value):
 
 
 class FtEncoder:
-    def __init__(self, bins, pos_probs, neg_probs):
-        self.bins = _cpu_float_tensor(bins)
-        self.pos_probs = pos_probs
-        self.neg_probs = neg_probs
-        self.cses = _cpu_float_tensor(2 * ((self.pos_probs + 1e-6) / (self.pos_probs + self.neg_probs + 2e-6)) - 1)
-        self.woes = _cpu_float_tensor(np.log((self.pos_probs + 1e-6) / (self.neg_probs + 1e-6))).clamp(-4, 4)
+    def __init__(self, bins, pos_probs, neg_probs, device=None):
+        device = device or (bins.device if isinstance(bins, torch.Tensor) else "cpu")
+        self.bins = _float_tensor(bins, device=device)
+        self.pos_probs = _float_numpy(pos_probs)
+        self.neg_probs = _float_numpy(neg_probs)
+        self.cses = _float_tensor(2 * ((self.pos_probs + 1e-6) / (self.pos_probs + self.neg_probs + 2e-6)) - 1, device=device)
+        self.woes = _float_tensor(np.log((self.pos_probs + 1e-6) / (self.neg_probs + 1e-6)), device=device).clamp(-4, 4)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
@@ -43,12 +56,15 @@ class FtEncoder:
         self.woes = _cpu_float_tensor(self.woes)
 
     def transform_cse(self, x):
-        x = _cpu_float_tensor(x)
+        x = _float_tensor(x, device=self.bins.device).contiguous()
         return self.cses[torch.searchsorted(self.bins, x)]
 
     def transform_woe(self, x):
-        x = _cpu_float_tensor(x)
+        x = _float_tensor(x, device=self.bins.device).contiguous()
         return self.woes[torch.searchsorted(self.bins, x)]
+
+    def dump_cpu(self):
+        return FtEncoder(self.bins.cpu(), self.pos_probs, self.neg_probs, device="cpu")
 
 
 class PickledEvidenceEncoder:

@@ -189,7 +189,8 @@ cython_debug/
 .vscode/
 
 # Research exports and notebook-derived scratch files
-notebooks/
+notebooks/*
+!notebooks/train_models.ipynb
 
 # Ruff stuff:
 .ruff_cache/
