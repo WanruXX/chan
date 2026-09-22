@@ -1,8 +1,8 @@
 import pickle
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping, Protocol
 
-import numpy as np
 import torch
 
 from chan.models.feature_lists import get_feature_lists_for_artifact
@@ -10,6 +10,11 @@ from chan.utils.utilities import Ft
 
 
 MAX_LOOKUP_LEN = 60 * 24
+
+
+class LiveEncoder(Protocol):
+    def transform(self, features) -> torch.Tensor:
+        ...
 
 
 def _cpu_float_tensor(values):
@@ -34,28 +39,23 @@ class FtEncoder:
         self.pos_probs = pos_probs
         self.neg_probs = neg_probs
         self.cses = _cpu_float_tensor(2 * ((self.pos_probs + 1e-6) / (self.pos_probs + self.neg_probs + 2e-6)) - 1)
-        self.woes = _cpu_float_tensor(np.log((self.pos_probs + 1e-6) / (self.neg_probs + 1e-6))).clamp(-4, 4)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         self.bins = _cpu_float_tensor(self.bins)
-        self.cses = _cpu_float_tensor(self.cses)
-        self.woes = _cpu_float_tensor(self.woes)
+        if hasattr(self, "cses"):
+            self.cses = _cpu_float_tensor(self.cses)
+        elif hasattr(self, "pos_probs") and hasattr(self, "neg_probs"):
+            self.cses = _cpu_float_tensor(2 * ((self.pos_probs + 1e-6) / (self.pos_probs + self.neg_probs + 2e-6)) - 1)
+        else:
+            self.cses = torch.zeros(len(self.bins) + 1, dtype=torch.float32)
 
-    def transform_cse(self, x):
+    def transform(self, x):
         x = _cpu_float_tensor(x)
         return self.cses[torch.searchsorted(self.bins, x)]
 
-    def transform_woe(self, x):
-        x = _cpu_float_tensor(x)
-        return self.woes[torch.searchsorted(self.bins, x)]
-
 
 class PickledEvidenceEncoder:
-    pass
-
-
-class PickledObjectPlaceholder:
     pass
 
 
@@ -63,35 +63,20 @@ class _NotebookEvidenceUnpickler(pickle.Unpickler):
     def find_class(self, module, name):
         if name == "FtEncoder":
             return FtEncoder
-        if name in {"EvidenceEncoder", "EvidenceEncoderOrg"}:
+        if name == "EvidenceEncoder":
             return PickledEvidenceEncoder
         if name == "Ft":
             return Ft
-        if module == "__main__" and name in {"UnifiedEvidenceInteractionModel", "TransitionFusionTwoUEIM", "MLPBlock"}:
-            from chan.models.ueim import MLPBlock, TransitionFusionTwoUEIM, UnifiedEvidenceInteractionModel
+        if module == "__main__" and name in {"UnifiedEvidenceInteractionModel", "FusionCore", "FusionTwoUEIM", "MLPBlock"}:
+            from chan.models.ueim import FusionCore, FusionTwoUEIM, MLPBlock, UnifiedEvidenceInteractionModel
 
             return {
                 "UnifiedEvidenceInteractionModel": UnifiedEvidenceInteractionModel,
-                "TransitionFusionTwoUEIM": TransitionFusionTwoUEIM,
+                "FusionCore": FusionCore,
+                "FusionTwoUEIM": FusionTwoUEIM,
                 "MLPBlock": MLPBlock,
             }[name]
-        if module == "__main__":
-            return PickledObjectPlaceholder
         return super().find_class(module, name)
-
-
-def load_pickled_evidence_encoder(path):
-    with open(path, "rb") as file:
-        return _NotebookEvidenceUnpickler(file).load()
-
-
-def _get_artifact_payload(artifact):
-    if isinstance(artifact, dict):
-        if "results" in artifact and isinstance(artifact["results"], dict):
-            return artifact["results"]
-        if "final" in artifact and isinstance(artifact["final"], dict):
-            return artifact["final"]
-    return artifact
 
 
 def load_pickled_training_artifact(path):
@@ -99,20 +84,14 @@ def load_pickled_training_artifact(path):
         return _NotebookEvidenceUnpickler(file).load()
 
 
-def extract_pickled_evidence_encoder(artifact, encoder_name):
-    payload = _get_artifact_payload(artifact)
-    if not isinstance(payload, dict):
-        raise TypeError("Expected a training artifact dict containing saved encoders.")
-    if encoder_name not in payload:
-        available = ", ".join(str(key) for key in payload.keys())
-        raise KeyError(f"Encoder {encoder_name!r} not found. Available artifact keys: {available}")
-    return payload[encoder_name]
+def _get_results_payload(artifact):
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("results"), dict):
+        raise TypeError("Expected latest notebook artifact with a 'results' dict.")
+    return artifact["results"]
 
 
 def extract_pickled_model(artifact):
-    payload = _get_artifact_payload(artifact)
-    if not isinstance(payload, dict):
-        raise TypeError("Expected a training artifact dict containing a saved model.")
+    payload = _get_results_payload(artifact)
     if "model" not in payload:
         available = ", ".join(str(key) for key in payload.keys())
         raise KeyError(f"Model not found. Available artifact keys: {available}")
@@ -134,24 +113,13 @@ class EvidenceEncoderLive:
     @classmethod
     def from_pickled_encoder(cls, encoder, feature_list=None):
         return cls(
-            getattr(encoder, "feat_encoders", {}),
+            encoder.feat_encoders,
             feature_list=feature_list,
-            all_pos=getattr(encoder, "all_pos", False),
-            all_neg=getattr(encoder, "all_neg", False),
+            all_pos=encoder.all_pos,
+            all_neg=encoder.all_neg,
         )
 
-    @classmethod
-    def from_pickle(cls, path, feature_list=None):
-        encoder = load_pickled_evidence_encoder(path)
-        return cls.from_pickled_encoder(encoder, feature_list=feature_list)
-
-    @classmethod
-    def from_training_pickle(cls, path, encoder_name, feature_list=None):
-        artifact = load_pickled_training_artifact(path)
-        encoder = extract_pickled_evidence_encoder(artifact, encoder_name)
-        return cls.from_pickled_encoder(encoder, feature_list=feature_list)
-
-    def transform(self, features, mode_name="cse", feature_list=None):
+    def transform(self, features, feature_list=None) -> torch.Tensor:
         features = _cpu_float_tensor(features)
         if features.ndim == 1:
             features = features.unsqueeze(0)
@@ -163,122 +131,116 @@ class EvidenceEncoderLive:
             active_features = tuple(_coerce_ft(feature) for feature in active_features)
 
         if self.all_pos:
-            fill_value = 4.0 if mode_name == "woe" else 1.0
-            return torch.full((features.shape[0], len(active_features)), fill_value, dtype=torch.float32)
+            return torch.full((features.shape[0], len(active_features)), 1.0, dtype=torch.float32)
         if self.all_neg:
-            fill_value = -4.0 if mode_name == "woe" else -1.0
-            return torch.full((features.shape[0], len(active_features)), fill_value, dtype=torch.float32)
+            return torch.full((features.shape[0], len(active_features)), -1.0, dtype=torch.float32)
 
         encoded = torch.zeros((features.shape[0], len(active_features)), dtype=torch.float32)
         for out_idx, feature in enumerate(active_features):
             if feature in {Ft.M2_dt0, Ft.M2_dp0}:
                 has_dt0 = features[:, Ft.M2_dt0.value] != MAX_LOOKUP_LEN + 1
                 if has_dt0.any():
-                    encoded[has_dt0, out_idx] = self._transform_feature(feature, features[has_dt0, feature.value], mode_name)
+                    encoded[has_dt0, out_idx] = self._transform_feature(feature, features[has_dt0, feature.value])
             else:
-                encoded[:, out_idx] = self._transform_feature(feature, features[:, feature.value], mode_name)
+                encoded[:, out_idx] = self._transform_feature(feature, features[:, feature.value])
 
         return encoded
 
-    def _transform_feature(self, feature, values, mode_name):
+    def _transform_feature(self, feature, values):
         encoder = self.feat_encoders[feature]
-        if mode_name == "cse":
-            return encoder.transform_cse(values)
-        if mode_name == "woe":
-            return encoder.transform_woe(values)
-        raise ValueError(f"Unsupported encoder mode: {mode_name}")
+        return encoder.transform(values)
 
 
 @dataclass
 class LiveModelArtifact:
     cfg: dict
     model: torch.nn.Module
-    encoders: dict[str, EvidenceEncoderLive]
+    encoders: Mapping[str, LiveEncoder]
+
+    def encode(self, encoder_name, features) -> torch.Tensor:
+        return self.encoders[encoder_name].transform(features)
 
     @property
-    def mode(self):
-        return self.cfg.get("mode", "cse")
-
-    def encode(self, encoder_name, features, mode_name=None):
-        return self.encoders[encoder_name].transform(features, mode_name or self.mode)
+    def is_fusion_model(self):
+        return {"prev2self_top", "prev2self_bot", "prev2curr_top", "prev2curr_bot", "curr_top", "curr_bot"}.issubset(self.encoders)
 
     @property
-    def is_transition_model(self):
-        return {"encoder_prev", "encoder_prev_self", "encoder_curr"}.issubset(self.encoders)
+    def is_pair_model(self):
+        return {"prev_top", "prev_bot", "curr_top", "curr_bot"}.issubset(self.encoders)
 
-    @property
-    def is_single_model(self):
-        return "encoder" in self.encoders
+    @staticmethod
+    def _encoder_name_for_current_fx(base_name, current_fx_type):
+        if current_fx_type not in {"top", "bot"}:
+            raise ValueError(f"current_fx_type must be 'top' or 'bot', got {current_fx_type!r}")
+        return f"{base_name}_{current_fx_type}"
+
+    def encode_pair_transition(self, prev_features, curr_features, current_fx_type):
+        x_prev = self.encode(self._encoder_name_for_current_fx("prev", current_fx_type), prev_features)
+        x_curr = self.encode(self._encoder_name_for_current_fx("curr", current_fx_type), curr_features)
+        return x_prev, x_curr
+
+    def encode_fusion_transition(self, prev_features, curr_features, current_fx_type):
+        x_prev_self = self.encode(self._encoder_name_for_current_fx("prev2self", current_fx_type), prev_features)
+        x_prev2curr = self.encode(self._encoder_name_for_current_fx("prev2curr", current_fx_type), prev_features)
+        x_curr = self.encode(self._encoder_name_for_current_fx("curr", current_fx_type), curr_features)
+        return x_prev_self, x_prev2curr, x_curr
 
     @torch.no_grad()
-    def predict_single(self, features, encoder_name=None, mode_name=None):
-        if encoder_name is None:
-            encoder_name = "encoder" if "encoder" in self.encoders else "encoder_curr"
-        x = self.encode(encoder_name, features, mode_name)
-        logits = self.model(x).view(-1)
-        return {
-            "logits": logits,
-            "probs": torch.sigmoid(logits),
-        }
+    def predict_transition(self, prev_features, curr_features, prev_label_known=None, return_aux=False, current_fx_type=None):
+        if self.is_fusion_model:
+            x_prev_self, x_prev2curr, x_curr = self.encode_fusion_transition(prev_features, curr_features, current_fx_type)
+            if prev_label_known is None:
+                prev_label_known = torch.zeros(x_curr.shape[0], dtype=torch.float32)
+            else:
+                prev_label_known = torch.as_tensor(prev_label_known, dtype=torch.float32)
 
-    @torch.no_grad()
-    def predict_transition(self, prev_features, prev_self_features, curr_features, prev_label_known=None, mode_name=None, return_aux=False):
-        x_prev = self.encode("encoder_prev", prev_features, mode_name)
-        x_prev_self = self.encode("encoder_prev_self", prev_self_features, mode_name)
-        x_curr = self.encode("encoder_curr", curr_features, mode_name)
-        if prev_label_known is None:
-            prev_label_known = torch.zeros(x_curr.shape[0], dtype=torch.float32)
-        else:
-            prev_label_known = torch.as_tensor(prev_label_known, dtype=torch.float32)
+            out = self.model(x_prev2self=x_prev_self, x_prev2curr=x_prev2curr, x_curr=x_curr, prev_label_known=prev_label_known, return_aux=return_aux)
+            out["curr_binary_prob"] = torch.sigmoid(out["curr_binary_logit"])
+            out["pair_probs"] = torch.softmax(out["pair_logits"], dim=-1)
+            return out
 
-        out = self.model(
-            x_prev=x_prev,
-            x_prev_self=x_prev_self,
-            x_curr=x_curr,
-            prev_label_known=prev_label_known,
-            return_aux=return_aux,
-        )
-        out["curr_binary_prob"] = torch.sigmoid(out["curr_binary_logit"])
-        out["pair_probs"] = torch.softmax(out["pair_logits"], dim=-1)
-        return out
+        elif self.is_pair_model:
+            x_prev, x_curr = self.encode_pair_transition(prev_features, curr_features, current_fx_type)
+            logits = self.model(torch.cat([x_prev, x_curr], dim=-1)).view(-1)
+            pair_logits = torch.zeros((logits.shape[0], 2), dtype=logits.dtype, device=logits.device)
+            return {
+                "curr_binary_logit": logits,
+                "curr_binary_prob": torch.sigmoid(logits),
+                "pair_logits": pair_logits,
+                "pair_probs": torch.softmax(pair_logits, dim=-1),
+            }
 
-
-def _get_single_encoder_name(payload):
-    if "encoder" in payload:
-        return "encoder"
-    if "evd_encoder" in payload:
-        return "evd_encoder"
-    if "encoder_curr" in payload and "encoder_prev" not in payload:
-        return "encoder_curr"
-    return None
+        raise ValueError("Artifact encoders must match the latest pair or fusion schema.")
 
 
 def load_live_model_artifact(path, encoder_feature_lists=None):
     artifact = load_pickled_training_artifact(path)
-    payload = _get_artifact_payload(artifact)
-    if not isinstance(payload, dict):
-        raise TypeError("Expected a training artifact dict containing model results.")
+    payload = _get_results_payload(artifact)
 
     if encoder_feature_lists is None:
         encoder_feature_lists = {}
 
+    if not isinstance(payload.get("evd_encoders"), dict):
+        raise TypeError("Expected latest notebook artifact results containing an 'evd_encoders' dict.")
+    encoder_payload = payload["evd_encoders"]
     encoders = {}
-    for encoder_name in ("encoder_prev", "encoder_prev_self", "encoder_curr"):
-        if encoder_name in payload:
+    for encoder_name in ("prev2self_top", "prev2self_bot", "prev2curr_top", "prev2curr_bot", "prev_top", "prev_bot", "curr_top", "curr_bot"):
+        if encoder_name in encoder_payload and encoder_payload[encoder_name] is not None:
             encoders[encoder_name] = EvidenceEncoderLive.from_pickled_encoder(
-                payload[encoder_name],
+                encoder_payload[encoder_name],
                 feature_list=encoder_feature_lists.get(encoder_name),
             )
 
-    single_encoder_name = _get_single_encoder_name(payload)
-    if single_encoder_name is not None:
-        encoders["encoder"] = EvidenceEncoderLive.from_pickled_encoder(
-            payload[single_encoder_name],
-            feature_list=encoder_feature_lists.get("encoder"),
-        )
+    if encoder_feature_lists:
+        expected_encoder_names = set(encoder_feature_lists)
+        actual_encoder_names = set(encoders)
+        if actual_encoder_names != expected_encoder_names:
+            missing = ", ".join(sorted(expected_encoder_names - actual_encoder_names)) or "none"
+            unexpected = ", ".join(sorted(actual_encoder_names - expected_encoder_names)) or "none"
+            raise ValueError(f"Artifact encoder schema does not match expected notebook schema. Missing: {missing}; unexpected: {unexpected}")
 
     return LiveModelArtifact(
-        cfg=artifact.get("cfg", {}) if isinstance(artifact, dict) else {},
+        cfg=artifact["cfg"],
         model=extract_pickled_model(artifact),
         encoders=encoders,
     )

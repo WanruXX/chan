@@ -1,5 +1,6 @@
 
 
+import copy
 from typing import Optional, cast
 
 import torch
@@ -27,12 +28,9 @@ class UnifiedEvidenceInteractionModel(nn.Module):
     def __init__(
         self,
         num_features: int,
-        mode: str = "cse",
-        use_confidence_gate: bool = True,
         confidence_num_bins: int = 50,
         cf_gate_min: float = 0.5,
         cf_gate_max: float = 2.0,
-        clip_woe: Optional[float] = 4.0,
         corr_scores: Optional[torch.Tensor] = None,
         reconstructability_scores: Optional[torch.Tensor] = None,
         learn_corr_prior: bool = True,
@@ -48,26 +46,29 @@ class UnifiedEvidenceInteractionModel(nn.Module):
         rd_gate_max: float = 1.1,
         learn_rd_gate_bounds: bool = False,
         rd_gate_bound_max_delta: float = 0.25,
+        use_consistency_block: bool = False,
+        consistency_hidden: int = 16,
+        pair_label_prior: Optional[torch.Tensor] = None,
     ):
         super().__init__()
-        assert mode in ["cse", "woe"]
         assert corr_init_prior_min <= corr_init_prior_max <= 1.0
         assert recon_init_prior_min <= recon_init_prior_max <= 1.0
         assert rd_gate_min <= 1.0 <= rd_gate_max
 
         self.num_features = num_features
-        self.mode = mode
-        self.use_confidence_gate = use_confidence_gate and (mode == "cse")
         self.confidence_num_bins = confidence_num_bins
         self.cf_gate_min = cf_gate_min
         self.cf_gate_max = cf_gate_max
-        self.clip_woe = clip_woe
 
         self.learn_corr_prior = learn_corr_prior
         self.learn_recon_prior = learn_recon_prior
         self.learn_redundancy_gate = learn_redundancy_gate
         self.learn_rd_gate_bounds = learn_rd_gate_bounds
         self.rd_gate_bound_max_delta = float(rd_gate_bound_max_delta)
+        self.use_consistency_block = use_consistency_block
+        self.prev_num_features = self.num_features // 2
+        self.curr_num_features = self.num_features - self.prev_num_features
+        self.consistency_hidden = consistency_hidden
 
         self.feature_scale = nn.Parameter(torch.ones(num_features))
         self.feature_bias = nn.Parameter(torch.zeros(num_features))
@@ -81,6 +82,12 @@ class UnifiedEvidenceInteractionModel(nn.Module):
 
         self.register_buffer("corr_scores", corr_scores.float())
         self.register_buffer("reconstructability_scores", reconstructability_scores.float())
+
+        if pair_label_prior is None:
+            pair_label_prior = torch.tensor([0.25, 0.25, 0.25, 0.25], dtype=torch.float32)
+        pair_label_prior = pair_label_prior.float()
+        pair_label_prior = pair_label_prior / pair_label_prior.sum().clamp_min(1e-12)
+        self.register_buffer("pair_label_prior", pair_label_prior)
 
         # ---------- corr prior params ----------
         self.corr_alpha_raw = nn.Parameter(self._inv_softplus_init(corr_init_alpha))
@@ -127,14 +134,24 @@ class UnifiedEvidenceInteractionModel(nn.Module):
             self.rd_gate_min_delta_logit.requires_grad_(False)
             self.rd_gate_max_delta_logit.requires_grad_(False)
 
-        if self.use_confidence_gate:
-            self.confidence_embed = nn.Embedding(confidence_num_bins, 1)
-            centers = torch.linspace(0.0, 1.0, confidence_num_bins)
-            init_gate = 1.0 + 0.5 * centers
-            init_norm = (init_gate - cf_gate_min) / (cf_gate_max - cf_gate_min)
-            init_norm = torch.clamp(init_norm, 1e-4, 1 - 1e-4)
-            init_logit = torch.logit(init_norm)
-            self.confidence_embed.weight = nn.Parameter(init_logit.unsqueeze(1))
+        self.confidence_embed = nn.Embedding(confidence_num_bins, 1)
+        centers = torch.linspace(0.0, 1.0, confidence_num_bins)
+        init_gate = 1.0 + 0.5 * centers
+        init_norm = (init_gate - cf_gate_min) / (cf_gate_max - cf_gate_min)
+        init_norm = torch.clamp(init_norm, 1e-4, 1 - 1e-4)
+        init_logit = torch.logit(init_norm)
+        self.confidence_embed.weight = nn.Parameter(init_logit.unsqueeze(1))
+
+        if self.use_consistency_block:
+            cons_in_dim = 20
+            self.consistency_mlp = nn.Sequential(
+                nn.Linear(cons_in_dim, consistency_hidden),
+                nn.ReLU(),
+                nn.Linear(consistency_hidden, consistency_hidden),
+                nn.ReLU(),
+            )
+            self.consistency_delta_head = nn.Linear(consistency_hidden, 1)
+            self.consistency_gate_head = nn.Linear(consistency_hidden, 1)
 
     # ---------- init helpers ----------
     def _inv_softplus_init(self, x: float) -> torch.Tensor:
@@ -167,11 +184,6 @@ class UnifiedEvidenceInteractionModel(nn.Module):
         raw = self.confidence_embed(idx).squeeze(-1)
         gate = self.cf_gate_min + (self.cf_gate_max - self.cf_gate_min) * torch.sigmoid(raw)
         return gate
-
-    def preprocess_input(self, x: torch.Tensor) -> torch.Tensor:
-        if self.mode == "woe" and self.clip_woe is not None:
-            x = torch.clamp(x, -self.clip_woe, self.clip_woe)
-        return x
 
     # ---------- generic prior mapping ----------
     def _get_prior_alpha(self, raw_param: torch.Tensor) -> torch.Tensor:
@@ -264,13 +276,7 @@ class UnifiedEvidenceInteractionModel(nn.Module):
 
     # ---------- main forward ----------
     def get_feature_contributions(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.preprocess_input(x)
-
-        if self.use_confidence_gate:
-            x_eff = x * self.get_confidence_gate(x)
-        else:
-            x_eff = x
-
+        x_eff = x * self.get_confidence_gate(x)
         x_eff = x_eff * self.get_effective_redundancy_gate().unsqueeze(0)
         contrib = x_eff * self.feature_scale.unsqueeze(0) + self.feature_bias.unsqueeze(0)
         return contrib
@@ -280,6 +286,60 @@ class UnifiedEvidenceInteractionModel(nn.Module):
         W = W - torch.diag(torch.diag(W))
         return W
 
+    def _get_consistency_features(self, contrib: torch.Tensor):
+        prev_contrib = contrib[:, :self.prev_num_features]
+        curr_contrib = contrib[:, self.prev_num_features:]
+
+        prev_logit = prev_contrib.sum(dim=-1)
+        curr_logit = curr_contrib.sum(dim=-1)
+        prev_prob = torch.sigmoid(prev_logit)
+        curr_prob = torch.sigmoid(curr_logit)
+        prev_norm = torch.norm(prev_contrib, dim=-1)
+        curr_norm = torch.norm(curr_contrib, dim=-1)
+        mean_logit = 0.5 * (prev_logit + curr_logit)
+        diff_logit = curr_logit - prev_logit
+        abs_diff_logit = torch.abs(diff_logit)
+        conf_gap = curr_norm - prev_norm
+        pred_pp = prev_prob * curr_prob
+        pred_pn = prev_prob * (1.0 - curr_prob)
+        pred_np = (1.0 - prev_prob) * curr_prob
+        pred_nn = (1.0 - prev_prob) * (1.0 - curr_prob)
+        pred_same = pred_pp + pred_nn
+        pred_opp = pred_pn + pred_np
+        pair_label_prior = cast(torch.Tensor, self.pair_label_prior)
+        prior_pp = pair_label_prior[0].expand_as(pred_pp)
+        prior_pn = pair_label_prior[1].expand_as(pred_pp)
+        prior_np = pair_label_prior[2].expand_as(pred_pp)
+        prior_nn = pair_label_prior[3].expand_as(pred_pp)
+        prior_same = prior_pp + prior_nn
+        prior_opp = prior_pn + prior_np
+        cons_feat = torch.stack(
+            [
+                prev_prob,
+                curr_prob,
+                mean_logit,
+                diff_logit,
+                abs_diff_logit,
+                prev_norm,
+                curr_norm,
+                conf_gap,
+                pred_pp,
+                pred_pn,
+                pred_np,
+                pred_nn,
+                pred_same,
+                pred_opp,
+                prior_pp,
+                prior_pn,
+                prior_np,
+                prior_nn,
+                pred_same - prior_same,
+                pred_opp - prior_opp,
+            ],
+            dim=-1,
+        )
+        return cons_feat, prev_logit, curr_logit
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         contrib = self.get_feature_contributions(x)
         main_logit = contrib.sum(dim=-1)
@@ -288,12 +348,18 @@ class UnifiedEvidenceInteractionModel(nn.Module):
         interaction_logit = 0.5 * torch.sum((contrib @ W) * contrib, dim=-1)
 
         logits = self.output_bias + main_logit + interaction_logit
+
+        if self.use_consistency_block:
+            cons_feat, prev_partial_logit, curr_partial_logit = self._get_consistency_features(contrib)
+            h_cons = self.consistency_mlp(cons_feat)
+            cons_delta = self.consistency_delta_head(h_cons).squeeze(-1)
+            cons_gate = torch.sigmoid(self.consistency_gate_head(h_cons)).squeeze(-1)
+            logits = logits + cons_gate * cons_delta
+
         return logits
 
     # ---------- losses ----------
     def smoothness_loss(self) -> torch.Tensor:
-        if not self.use_confidence_gate:
-            return torch.tensor(0.0, device=self.feature_scale.device)
         w = self.confidence_embed.weight.squeeze(-1)
         return ((w[1:] - w[:-1]) ** 2).mean()
 
@@ -353,26 +419,12 @@ class MLPBlock(nn.Module):
         return self.net(x)
 
 
-class TransitionFusionTwoUEIM(nn.Module):
-    """
-    Multitask model with explicit previous-branch reliability gate.
-
-    Branches:
-      prev_model       : previous features -> current target evidence
-      prev_self_model  : previous features -> previous target evidence
-      curr_model       : current features -> current target evidence
-
-    prev_label_known semantics:
-      - binary indicator
-      - if == 1, previous true label is known positive
-      - used to estimate reliability of previous-derived signals
-    """
-
+class FusionCore(nn.Module):
     def __init__(
         self,
-        prev_model,
-        prev_self_model,
-        curr_model,
+        prev_num_features,
+        prev_self_num_features,
+        curr_num_features,
         transition_type,
         use_prev_logit=True,
         use_curr_logit=True,
@@ -390,57 +442,26 @@ class TransitionFusionTwoUEIM(nn.Module):
         use_layernorm=False,
     ):
         super().__init__()
-
-        self.prev_model = prev_model
-        self.prev_self_model = prev_self_model
-        self.curr_model = curr_model
         self.transition_type = transition_type
-
         self.use_prev_logit = use_prev_logit
         self.use_curr_logit = use_curr_logit
         self.use_summary_stats = use_summary_stats
-
         self.use_transition_specific_stats = use_transition_specific_stats
         self.use_empirical_priors = use_empirical_priors
-
         self.use_prev_contrib = use_prev_contrib
         self.use_curr_contrib = use_curr_contrib
         self.use_prev_self_logit = use_prev_self_logit
         self.use_prev_self_contrib = use_prev_self_contrib
-
-        self.prev_num_features = prev_model.num_features
-        self.prev_self_num_features = prev_self_model.num_features
-        self.curr_num_features = curr_model.num_features
-
-        self.num_pair_classes = 2 if transition_type in ["t3_t1", "t3_t3"] else 3
-
-        # main coherence stats: prev->curr target and curr->curr target
+        self.prev_num_features = prev_num_features
+        self.prev_self_num_features = prev_self_num_features
+        self.curr_num_features = curr_num_features
+        self.num_pair_classes = 2 if transition_type in {"t3_t1", "t3_t3"} else 3
         self.summary_dim = 10
 
-        self.known_state_encoder = MLPBlock(
-            in_dim=1,
-            hidden_dim=known_hidden,
-            out_dim=known_hidden,
-            dropout=dropout,
-            use_layernorm=use_layernorm,
-        )
-
-        # reliability gate from previous-self prediction + known flag
-        # inputs:
-        #   prev_self_logit
-        #   sigmoid(prev_self_logit)
-        #   abs(prev_self_logit)
-        #   prev_label_known
-        self.prev_reliability_mlp = MLPBlock(
-            in_dim=4,
-            hidden_dim=max(8, fusion_hidden // 2),
-            out_dim=max(8, fusion_hidden // 2),
-            dropout=dropout,
-            use_layernorm=use_layernorm,
-        )
+        self.known_state_encoder = MLPBlock(1, known_hidden, known_hidden, dropout=dropout, use_layernorm=use_layernorm)
+        self.prev_reliability_mlp = MLPBlock(4, max(8, fusion_hidden // 2), max(8, fusion_hidden // 2), dropout=dropout, use_layernorm=use_layernorm)
         self.prev_reliability_head = nn.Linear(max(8, fusion_hidden // 2), 1)
 
-        # ----- main binary head input -----
         main_in_dim = 0
         if self.use_prev_logit:
             main_in_dim += 1
@@ -452,199 +473,114 @@ class TransitionFusionTwoUEIM(nn.Module):
             main_in_dim += self.prev_num_features
         if self.use_curr_contrib:
             main_in_dim += self.curr_num_features
-        main_in_dim += 1  # reliability scalar
-
-        self.main_fusion = MLPBlock(
-            in_dim=main_in_dim,
-            hidden_dim=fusion_hidden,
-            out_dim=fusion_hidden,
-            dropout=dropout,
-            use_layernorm=use_layernorm,
-        )
+        main_in_dim += 1
+        self.main_fusion = MLPBlock(main_in_dim, fusion_hidden, fusion_hidden, dropout=dropout, use_layernorm=use_layernorm)
         self.main_weight_head = nn.Linear(fusion_hidden, 2)
         self.main_delta_head = nn.Linear(fusion_hidden, 1)
         self.main_gate_head = nn.Linear(fusion_hidden, 1)
 
-        # ----- auxiliary pair head input -----
-        aux_in_dim = known_hidden
-        aux_in_dim += 1  # prev_self_logit_eff
-        aux_in_dim += 1  # curr_logit
-        aux_in_dim += 1  # reliability scalar
-        aux_in_dim += 4  # prev_self_prob_eff, curr_prob, abs_prev_self_logit_eff, abs_curr_logit
+        aux_in_dim = known_hidden + 7
         if self.use_prev_self_contrib:
             aux_in_dim += self.prev_self_num_features
         if self.use_curr_contrib:
             aux_in_dim += self.curr_num_features
-
-        self.aux_fusion = MLPBlock(
-            in_dim=aux_in_dim,
-            hidden_dim=fusion_hidden,
-            out_dim=fusion_hidden,
-            dropout=dropout,
-            use_layernorm=use_layernorm,
-        )
+        self.aux_fusion = MLPBlock(aux_in_dim, fusion_hidden, fusion_hidden, dropout=dropout, use_layernorm=use_layernorm)
         self.aux_classifier = nn.Linear(fusion_hidden, self.num_pair_classes)
 
     def build_main_summary_stats(self, prev_logit, curr_logit):
         prev_prob = torch.sigmoid(prev_logit)
         curr_prob = torch.sigmoid(curr_logit)
-
-        mean_logit = 0.5 * (prev_logit + curr_logit)
         diff_logit = curr_logit - prev_logit
-        abs_diff_logit = torch.abs(diff_logit)
-
-        abs_prev_logit = torch.abs(prev_logit)
-        abs_curr_logit = torch.abs(curr_logit)
-        conf_gap = abs_curr_logit - abs_prev_logit
-
-        both_pos_prob = prev_prob * curr_prob
-        both_neg_prob = (1.0 - prev_prob) * (1.0 - curr_prob)
-
-        stats = torch.stack(
+        return torch.stack(
             [
                 prev_prob,
                 curr_prob,
-                mean_logit,
+                0.5 * (prev_logit + curr_logit),
                 diff_logit,
-                abs_diff_logit,
-                abs_prev_logit,
-                abs_curr_logit,
-                conf_gap,
-                both_pos_prob,
-                both_neg_prob,
+                torch.abs(diff_logit),
+                torch.abs(prev_logit),
+                torch.abs(curr_logit),
+                torch.abs(curr_logit) - torch.abs(prev_logit),
+                prev_prob * curr_prob,
+                (1.0 - prev_prob) * (1.0 - curr_prob),
             ],
             dim=-1,
         )
-        return stats
 
     def build_prev_reliability(self, prev_self_logit, prev_label_known):
-        """
-        Reliability of previous-derived information.
-
-        If prev_label_known == 1, the previous true label is known positive.
-        So a positive prev_self_logit should increase reliability,
-        while a negative prev_self_logit should decrease reliability.
-
-        If prev_label_known == 0, reliability is learned more softly from
-        prediction confidence itself.
-        """
         prev_self_prob = torch.sigmoid(prev_self_logit)
         abs_prev_self_logit = torch.abs(prev_self_logit)
         known = prev_label_known.float().view(-1)
-
-        reliability_in = torch.stack(
-            [
-                prev_self_logit,
-                prev_self_prob,
-                abs_prev_self_logit,
-                known,
-            ],
-            dim=-1,
-        )
+        reliability_in = torch.stack([prev_self_logit, prev_self_prob, abs_prev_self_logit, known], dim=-1)
         h_rel = self.prev_reliability_mlp(reliability_in)
         learned_rel = torch.sigmoid(self.prev_reliability_head(h_rel)).view(-1)
-
-        # explicit positive-known correction:
-        # if known==1, push reliability upward when prev_self_logit is positive,
-        # downward when prev_self_logit is negative
-        positive_consistency = torch.sigmoid(prev_self_logit)  # high if predicts positive
-        reliability = torch.where(
-            known > 0.5,
-            0.5 * learned_rel + 0.5 * positive_consistency,
-            learned_rel,
-        )
+        reliability = torch.where(known > 0.5, 0.5 * learned_rel + 0.5 * prev_self_prob, learned_rel)
         return reliability.clamp(0.0, 1.0)
 
-    def forward(self, x_prev, x_prev_self, x_curr, prev_label_known=None, return_aux=False):
-        # ----- main-task branches -----
-        prev_logit_raw = self.prev_model(x_prev).view(-1)       # prev -> current target
-        curr_logit = self.curr_model(x_curr).view(-1)           # curr -> current target
-
-        # ----- previous-self branch for reliability + aux pair head -----
-        prev_self_logit_raw = self.prev_self_model(x_prev_self).view(-1)   # prev -> previous target
-
-        if prev_label_known is None:
-            prev_label_known = torch.zeros_like(prev_self_logit_raw)
-
+    def forward(
+        self,
+        prev_logit_raw,
+        prev_self_logit_raw,
+        curr_logit,
+        prev_label_known,
+        prev_contrib_raw=None,
+        prev_self_contrib_raw=None,
+        curr_contrib=None,
+        return_aux=False,
+    ):
         reliability = self.build_prev_reliability(prev_self_logit_raw, prev_label_known)
-
-        # reliability-gated previous signals
         prev_logit = reliability * prev_logit_raw
         prev_self_logit = reliability * prev_self_logit_raw
 
-        # ----- main head -----
         main_inputs = []
         if self.use_prev_logit:
             main_inputs.append(prev_logit.unsqueeze(-1))
         if self.use_curr_logit:
             main_inputs.append(curr_logit.unsqueeze(-1))
-
         main_summary_stats = None
         if self.use_summary_stats:
             main_summary_stats = self.build_main_summary_stats(prev_logit, curr_logit)
             main_inputs.append(main_summary_stats)
-
         prev_contrib = None
         if self.use_prev_contrib:
-            prev_contrib_raw = self.prev_model.get_feature_contributions(x_prev)
+            if prev_contrib_raw is None:
+                raise ValueError("prev_contrib_raw is required when use_prev_contrib=True")
             prev_contrib = reliability.unsqueeze(-1) * prev_contrib_raw
             main_inputs.append(prev_contrib)
-
-        curr_contrib = None
         if self.use_curr_contrib:
-            curr_contrib = self.curr_model.get_feature_contributions(x_curr)
+            if curr_contrib is None:
+                raise ValueError("curr_contrib is required when use_curr_contrib=True")
             main_inputs.append(curr_contrib)
-
         main_inputs.append(reliability.unsqueeze(-1))
 
-        z_main = torch.cat(main_inputs, dim=-1)
-        h_main = self.main_fusion(z_main)
-
-        raw_w = self.main_weight_head(h_main)
-        weights = F.softmax(raw_w, dim=-1)
+        h_main = self.main_fusion(torch.cat(main_inputs, dim=-1))
+        weights = F.softmax(self.main_weight_head(h_main), dim=-1)
         w_prev = weights[:, 0]
         w_curr = weights[:, 1]
         base_curr_logit = w_prev * prev_logit + w_curr * curr_logit
-
         delta = self.main_delta_head(h_main).view(-1)
         gate = torch.sigmoid(self.main_gate_head(h_main)).view(-1)
         curr_binary_logit = base_curr_logit + gate * delta
 
-        # ----- auxiliary pair head -----
         prev_self_prob = torch.sigmoid(prev_self_logit)
         curr_prob = torch.sigmoid(curr_logit)
-        abs_prev_self_logit = torch.abs(prev_self_logit)
-        abs_curr_logit = torch.abs(curr_logit)
-
-        known = prev_label_known.float().view(-1, 1)
-        known_repr = self.known_state_encoder(known)
-
+        known_repr = self.known_state_encoder(prev_label_known.float().view(-1, 1))
         aux_inputs = [
             prev_self_logit.unsqueeze(-1),
             curr_logit.unsqueeze(-1),
             reliability.unsqueeze(-1),
-            torch.stack(
-                [prev_self_prob, curr_prob, abs_prev_self_logit, abs_curr_logit],
-                dim=-1
-            ),
+            torch.stack([prev_self_prob, curr_prob, torch.abs(prev_self_logit), torch.abs(curr_logit)], dim=-1),
             known_repr,
         ]
-
         prev_self_contrib = None
         if self.use_prev_self_contrib:
-            prev_self_contrib_raw = self.prev_self_model.get_feature_contributions(x_prev_self)
+            if prev_self_contrib_raw is None:
+                raise ValueError("prev_self_contrib_raw is required when use_prev_self_contrib=True")
             prev_self_contrib = reliability.unsqueeze(-1) * prev_self_contrib_raw
             aux_inputs.append(prev_self_contrib)
-
-        if self.use_curr_contrib and curr_contrib is not None:
+        if self.use_curr_contrib:
             aux_inputs.append(curr_contrib)
-        elif self.use_curr_contrib:
-            curr_contrib = self.curr_model.get_feature_contributions(x_curr)
-            aux_inputs.append(curr_contrib)
-
-        z_aux = torch.cat(aux_inputs, dim=-1)
-        h_aux = self.aux_fusion(z_aux)
-        pair_logits = self.aux_classifier(h_aux)
+        pair_logits = self.aux_classifier(self.aux_fusion(torch.cat(aux_inputs, dim=-1)))
 
         if return_aux:
             return {
@@ -667,8 +603,104 @@ class TransitionFusionTwoUEIM(nn.Module):
                 "curr_contrib": curr_contrib,
                 "prev_self_contrib": prev_self_contrib,
             }
+        return {"curr_binary_logit": curr_binary_logit, "pair_logits": pair_logits}
 
-        return {
-            "curr_binary_logit": curr_binary_logit,
-            "pair_logits": pair_logits,
+
+class FusionTwoUEIM(nn.Module):
+    def __init__(
+        self,
+        prev_model,
+        curr_model,
+        transition_type,
+        use_prev_logit=True,
+        use_curr_logit=True,
+        use_summary_stats=True,
+        use_transition_specific_stats=False,
+        use_empirical_priors=False,
+        empirical_pair_priors=None,
+        use_prev_contrib=False,
+        use_curr_contrib=False,
+        use_prev_self_logit=True,
+        use_prev_self_contrib=False,
+        known_hidden=8,
+        fusion_hidden=64,
+        dropout=0.0,
+        use_layernorm=False,
+    ):
+        super().__init__()
+        self.prev_model = prev_model
+        self.prev_self_model = copy.deepcopy(prev_model)
+        self.curr_model = curr_model
+        self.transition_type = transition_type
+        self.use_prev_logit = use_prev_logit
+        self.use_curr_logit = use_curr_logit
+        self.use_summary_stats = use_summary_stats
+        self.use_transition_specific_stats = use_transition_specific_stats
+        self.use_empirical_priors = use_empirical_priors
+        self.use_prev_contrib = use_prev_contrib
+        self.use_curr_contrib = use_curr_contrib
+        self.use_prev_self_logit = use_prev_self_logit
+        self.use_prev_self_contrib = use_prev_self_contrib
+        self.prev_num_features = prev_model.num_features
+        self.prev_self_num_features = self.prev_self_model.num_features
+        self.curr_num_features = curr_model.num_features
+        self.fusion_core = FusionCore(
+            self.prev_num_features,
+            self.prev_self_num_features,
+            self.curr_num_features,
+            transition_type,
+            use_prev_logit=use_prev_logit,
+            use_curr_logit=use_curr_logit,
+            use_summary_stats=use_summary_stats,
+            use_transition_specific_stats=use_transition_specific_stats,
+            use_empirical_priors=use_empirical_priors,
+            empirical_pair_priors=empirical_pair_priors,
+            use_prev_contrib=use_prev_contrib,
+            use_curr_contrib=use_curr_contrib,
+            use_prev_self_logit=use_prev_self_logit,
+            use_prev_self_contrib=use_prev_self_contrib,
+            known_hidden=known_hidden,
+            fusion_hidden=fusion_hidden,
+            dropout=dropout,
+            use_layernorm=use_layernorm,
+        )
+
+    def _extract_logit(self, out):
+        if isinstance(out, dict):
+            return out["curr_binary_logit"].view(-1)
+        return out.view(-1)
+
+    def compute_branch_outputs(self, x_prev, x_prev_self, x_curr):
+        prev_out = self.prev_model(x_prev)
+        prev_self_out = self.prev_self_model(x_prev_self)
+        curr_out = self.curr_model(x_curr)
+        outputs = {
+            "prev_logit_raw": self._extract_logit(prev_out),
+            "prev_self_logit_raw": self._extract_logit(prev_self_out),
+            "curr_logit": self._extract_logit(curr_out),
+            "prev_contrib_raw": None,
+            "prev_self_contrib_raw": None,
+            "curr_contrib": None,
         }
+        if self.use_prev_contrib:
+            outputs["prev_contrib_raw"] = self.prev_model.get_feature_contributions(x_prev)
+        if self.use_prev_self_contrib:
+            outputs["prev_self_contrib_raw"] = self.prev_self_model.get_feature_contributions(x_prev_self)
+        if self.use_curr_contrib:
+            outputs["curr_contrib"] = self.curr_model.get_feature_contributions(x_curr)
+        return outputs
+
+    def forward(self, x_prev2self, x_prev2curr, x_curr, prev_label_known, return_aux=False):
+        branch = self.compute_branch_outputs(x_prev2curr, x_prev2self, x_curr)
+        return self.fusion_core(
+            prev_logit_raw=branch["prev_logit_raw"],
+            prev_self_logit_raw=branch["prev_self_logit_raw"],
+            curr_logit=branch["curr_logit"],
+            prev_label_known=prev_label_known,
+            prev_contrib_raw=branch["prev_contrib_raw"],
+            prev_self_contrib_raw=branch["prev_self_contrib_raw"],
+            curr_contrib=branch["curr_contrib"],
+            return_aux=return_aux,
+        )
+
+

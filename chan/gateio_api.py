@@ -77,6 +77,16 @@ class GateIoFuturesRestApi:
             return positions
         return None
 
+    def get_futures_ticker(self):
+        url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/tickers"
+        response = self.session.get(url, params={"contract": self.cfg.gate_contract}, headers=self.headers, timeout=10)
+        response.raise_for_status()
+        payload = response.json()
+        ticker = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(ticker, dict):
+            raise ValueError(f"Unexpected Gate.io ticker response: {payload!r}")
+        return ticker
+
     def enter_long(self, decision: TradeDecision):
         return self._enter_position(TradeStatus.LONG, decision)
 
@@ -92,7 +102,6 @@ class GateIoFuturesRestApi:
     def _enter_position(self, trade_status: TradeStatus, decision: TradeDecision):
         if decision.stop_loss_price is None:
             raise ValueError("Cannot enter Gate.io order without a stop_loss_price on the trade decision.")
-
         self._set_leverage()
         account = None if decision.account_balance is not None else self.get_futures_account()
         mark_price = self._get_mark_price()
@@ -107,7 +116,11 @@ class GateIoFuturesRestApi:
             "pos_margin_mode": self.cfg.gate_pos_margin_mode,
             "tpsl_sl_trigger_price": self._format_decimal(decision.stop_loss_price),
         }
+        if decision.take_profit_price is not None:
+            payload["tpsl_tp_trigger_price"] = self._format_decimal(decision.take_profit_price)
         order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
+        if isinstance(order, dict):
+            order.setdefault("size", str(size))
         if self.logger is not None:
             self.logger.info(
                 "Gate.io market %s order submitted: contract=%s size=%s mark=%s sl=%s order_id=%s",
@@ -121,18 +134,20 @@ class GateIoFuturesRestApi:
         return order
 
     def _close_position(self, auto_size, decision: TradeDecision):
+        close_size = None if decision.order_size is None else -int(decision.order_size)
         payload = {
             "contract": self.cfg.gate_contract,
-            "size": "0",
+            "size": "0" if close_size is None else str(close_size),
             "price": "0",
             "close": True,
             "reduce_only": True,
-            "auto_size": auto_size,
             "tif": "ioc",
             "text": self._build_order_text(decision),
             "market_order_slip_ratio": self.cfg.gate_market_order_slip_ratio,
             "pos_margin_mode": self.cfg.gate_pos_margin_mode,
         }
+        if close_size is None:
+            payload["auto_size"] = auto_size
         order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
         if self.logger is not None:
             self.logger.info(
@@ -190,13 +205,7 @@ class GateIoFuturesRestApi:
         )
 
     def _get_mark_price(self):
-        url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/tickers"
-        response = self.session.get(url, params={"contract": self.cfg.gate_contract}, headers=self.headers, timeout=10)
-        response.raise_for_status()
-        payload = response.json()
-        ticker = payload[0] if isinstance(payload, list) and payload else payload
-        if not isinstance(ticker, dict):
-            raise ValueError(f"Unexpected Gate.io ticker response: {payload!r}")
+        ticker = self.get_futures_ticker()
         price = ticker.get("mark_price") or ticker.get("last") or ticker.get("index_price")
         if price is None:
             raise ValueError(f"Gate.io ticker response does not contain a usable price: {ticker!r}")

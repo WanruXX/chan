@@ -2,3 +2,8 @@ requests
 torch
 numpy
 pytest
+pandas
+scikit-learn
+scipy
+matplotlib
+tqdm

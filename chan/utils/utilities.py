@@ -24,44 +24,42 @@ class Ft(Enum):
     s3_slope_right = 9
     ms3 = 10
     d_ml_ms3 = 11
-    dml_fx_prev = 12
+    dt_fx_prev = 12
     ml_slope_fx_prev = 13
 
     dist2X_ml = 14
     cur_range = 15
-    avg_range_s3_cur = 40
-    dp_0_cur = 16
+    avg_range_s3_cur = 16
+    dp_0_cur = 17
 
-    dp_s_01 = 17
-    dp_s_02 = 18
-    dp_s_03 = 19
-    dp_s_21 = 20
-    dp_s_01_21 = 21
-    dp_s_0_F = 22
-    dt_s_0_F = 23
+    dp_s_01 = 18
+    dp_s_02 = 19
+    dp_s_03 = 20
+    dp_s_21 = 21
+    dp_s_01_21 = 22
+    dp_s_0_F = 23
+    dt_s_0_F = 24
 
-    dp_l_01 = 24
-    dp_l_02 = 25
-    dp_l_03 = 26
-    dp_l_21 = 27
-    dp_l_01_21 = 28
-    dp_l_0_F = 29
-    dt_l_0_F = 30
+    dp_l_01 = 25
+    dp_l_02 = 26
+    dp_l_03 = 27
+    dp_l_21 = 28
+    dp_l_01_21 = 29
+    dp_l_0_F = 30
+    dt_l_0_F = 31
 
-    dp_q_01 = 31
-    dp_q_02 = 32
-    dp_q_03 = 33
-    dp_q_21 = 34
-    dp_q_01_21 = 35
-    dp_q_0_F = 36
-    dt_q_0_F = 37
+    dp_q_01 = 32
+    dp_q_02 = 33
+    dp_q_03 = 34
+    dp_q_21 = 35
+    dp_q_01_21 = 36
+    dp_q_0_F = 37
+    dt_q_0_F = 38
 
-    M2_dt0 = 38
-    M2_dp0 = 39
+    M2_dt0 = 39
+    M2_dp0 = 40
 
-    dt_fx_prev = 41
-
-FEAT_NUM = 42
+FEAT_NUM = 41
 
 class StatusCode(Enum):
     INIT = 0
@@ -91,7 +89,6 @@ class TradingPointType(Enum):
 
 class ClassificationTask(Enum):
     IF_SUCC = "if_succ"
-    IF_SUCC_FLIP = "if_succ_flip"
     SIG_SUCC = "sig_succ"
     BIG_FAIL = "big_fail"
 

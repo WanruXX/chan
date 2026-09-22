@@ -12,6 +12,7 @@ from chan.utils.utilities import (
     FeatureCalculationResult,
     FeaturePoint,
     TradingPointType,
+    get_slice_extrema_dist,
 )
 from chan.utils.macd_calculator import MacdFeature
 from chan.config.settings import Config
@@ -39,6 +40,10 @@ class FeatureContainer:
         self.last_fx_idx = -1
         self.last_fx_row = None
         self.last_fx_point = None
+        self.last_top_price_anchor_id = None
+        self.dummy_kline_timestamp = None
+        self._passive_stop_ids1_cache = None
+        self._passive_stop_ids1_cache_len = 0
         
 
     def _append_batch(self, batch: KlineTensorBatch):
@@ -48,6 +53,7 @@ class FeatureContainer:
         self.lows = torch.cat((self.lows, batch.lows))
         self.closes = torch.cat((self.closes, batch.closes))
         self.volumes = torch.cat((self.volumes, batch.volumes))
+        self._clear_passive_stop_cache()
 
     def _set_batch(self, batch: KlineTensorBatch):
         self.timestamps = batch.timestamps
@@ -56,6 +62,12 @@ class FeatureContainer:
         self.lows = batch.lows
         self.closes = batch.closes
         self.volumes = batch.volumes
+        self.dummy_kline_timestamp = None
+        self._clear_passive_stop_cache()
+
+    def _clear_passive_stop_cache(self):
+        self._passive_stop_ids1_cache = None
+        self._passive_stop_ids1_cache_len = 0
         
     def init_from_kline(self, kline_json):
         bars = [KlineBar.from_kline_json(entry, self.cfg.volume_scalar) for entry in kline_json]
@@ -77,7 +89,27 @@ class FeatureContainer:
         self.cal_mq.init_with_prices(self.highs, self.lows, self.closes)
         
         self.features = torch.zeros((len(self.timestamps), FEAT_NUM), dtype=torch.float32)
-        self._init_last_fx_state()
+        self._rebuild_feature_state()
+
+    def upsert_dummy_kline(self, kline_json):
+        bar = KlineBar.from_kline_json(kline_json, self.cfg.volume_scalar)
+        if len(self.timestamps) == 0:
+            return StatusCode.REINIT_REQUIRED
+
+        last_timestamp = int(self.timestamps[-1].item())
+        if bar.timestamp == last_timestamp:
+            self._replace_last_bar(bar)
+            self.dummy_kline_timestamp = bar.timestamp
+            self.init_features()
+            return StatusCode.SYNC_SUCCESS
+        if bar.timestamp != last_timestamp + SEC_IN_MIN:
+            self.logger.warning("Dummy kline timestamp %s does not follow existing last timestamp %s", bar.timestamp, last_timestamp)
+            return StatusCode.SYNC_RETRY_REQUIRED
+
+        self._append_batch(KlineTensorBatch.from_bars([bar]))
+        self.update_features_with_at_kline_idx(len(self.timestamps) - 1)
+        self.dummy_kline_timestamp = bar.timestamp
+        return StatusCode.SYNC_SUCCESS
         
     def update_with_new_kline(self, new_kline_json):
         if CURRENT_TIMESTAMP() - self.timestamps[-1] < SEC_IN_MIN:
@@ -89,38 +121,61 @@ class FeatureContainer:
             self.logger.warning(f"Failed to initialize new kline data. Status code: {new_kline_status}")
             return StatusCode.SYNC_RETRY_REQUIRED
         
-        if CURRENT_TIMESTAMP() - new_klines.timestamps[-1] >= SEC_IN_MIN:
-            self.logger.warning(f"New kline data is outdated. Last timestamp in new data: {new_klines.timestamps[-1]}, Current timestamp: {CURRENT_TIMESTAMP()}")
-            return StatusCode.SYNC_RETRY_REQUIRED
-        else:
-            if new_klines.timestamps[0] <= self.timestamps[-1]:
-                self.logger.warning(f"New kline data overlaps with existing data. Existing last timestamp: {self.timestamps[-1]}, New first timestamp: {new_klines.timestamps[0]}")
-                overlap_index = torch.nonzero(new_klines.timestamps > self.timestamps[-1], as_tuple=True)[0]
-                if len(overlap_index) == 0:
-                    self.logger.warning("All new kline data overlaps with existing data. No update performed.")
-                    return StatusCode.SYNC_RETRY_REQUIRED
-                new_klines.timestamps = new_klines.timestamps[overlap_index]
-                new_klines.opens = new_klines.opens[overlap_index]
-                new_klines.highs = new_klines.highs[overlap_index]
-                new_klines.lows = new_klines.lows[overlap_index]
-                new_klines.closes = new_klines.closes[overlap_index]
-                new_klines.volumes = new_klines.volumes[overlap_index]
-            
-            if new_klines.timestamps[0] != self.timestamps[-1] + SEC_IN_MIN:
-                self.logger.warning(f"Non-successive timestamps detected after overlap. Expected first new timestamp: {self.timestamps[-1] + SEC_IN_MIN}, Actual first new timestamp: {new_klines.timestamps[0]}")
-                return StatusCode.SYNC_RETRY_REQUIRED
+        replaced_dummy = False
+        if self.dummy_kline_timestamp is not None:
+            dummy_matches = torch.nonzero(new_klines.timestamps == self.dummy_kline_timestamp, as_tuple=True)[0]
+            if len(dummy_matches) > 0 and len(self.timestamps) > 0 and int(self.timestamps[-1].item()) == self.dummy_kline_timestamp:
+                match_idx = int(dummy_matches[-1].item())
+                self._replace_last_bar(KlineBar(
+                    timestamp=int(new_klines.timestamps[match_idx].item()),
+                    low=float(new_klines.lows[match_idx].item()),
+                    high=float(new_klines.highs[match_idx].item()),
+                    open=float(new_klines.opens[match_idx].item()),
+                    close=float(new_klines.closes[match_idx].item()),
+                    volume=float(new_klines.volumes[match_idx].item()),
+                ))
+                self.dummy_kline_timestamp = None
+                self.init_features()
+                replaced_dummy = True
 
-            self._append_batch(KlineTensorBatch(
-                timestamps=new_klines.timestamps,
-                opens=new_klines.opens,
-                highs=new_klines.highs,
-                lows=new_klines.lows,
-                closes=new_klines.closes,
-                volumes=new_klines.volumes,
-            ))
-            for idx in range(len(self.timestamps) - len(new_klines.timestamps), len(self.timestamps)):
-                self.update_features_with_at_kline_idx(idx)
-            return StatusCode.SYNC_SUCCESS
+        if new_klines.timestamps[0] <= self.timestamps[-1]:
+            self.logger.warning(f"New kline data overlaps with existing data. Existing last timestamp: {self.timestamps[-1]}, New first timestamp: {new_klines.timestamps[0]}")
+            overlap_index = torch.nonzero(new_klines.timestamps > self.timestamps[-1], as_tuple=True)[0]
+            if len(overlap_index) == 0:
+                if replaced_dummy:
+                    return StatusCode.SYNC_SUCCESS
+                self.logger.warning("All new kline data overlaps with existing data. No update performed.")
+                return StatusCode.SYNC_RETRY_REQUIRED
+            new_klines.timestamps = new_klines.timestamps[overlap_index]
+            new_klines.opens = new_klines.opens[overlap_index]
+            new_klines.highs = new_klines.highs[overlap_index]
+            new_klines.lows = new_klines.lows[overlap_index]
+            new_klines.closes = new_klines.closes[overlap_index]
+            new_klines.volumes = new_klines.volumes[overlap_index]
+        
+        if new_klines.timestamps[0] != self.timestamps[-1] + SEC_IN_MIN:
+            self.logger.warning(f"Non-successive timestamps detected after overlap. Expected first new timestamp: {self.timestamps[-1] + SEC_IN_MIN}, Actual first new timestamp: {new_klines.timestamps[0]}")
+            return StatusCode.SYNC_RETRY_REQUIRED
+
+        self._append_batch(KlineTensorBatch(
+            timestamps=new_klines.timestamps,
+            opens=new_klines.opens,
+            highs=new_klines.highs,
+            lows=new_klines.lows,
+            closes=new_klines.closes,
+            volumes=new_klines.volumes,
+        ))
+        for idx in range(len(self.timestamps) - len(new_klines.timestamps), len(self.timestamps)):
+            self.update_features_with_at_kline_idx(idx)
+        return StatusCode.SYNC_SUCCESS
+
+    def _replace_last_bar(self, bar: KlineBar):
+        self.timestamps[-1] = int(bar.timestamp)
+        self.opens[-1] = float(bar.open)
+        self.highs[-1] = float(bar.high)
+        self.lows[-1] = float(bar.low)
+        self.closes[-1] = float(bar.close)
+        self.volumes[-1] = float(bar.volume)
         
     def update_features_with_at_kline_idx(self, idx):
         high = self.highs[idx]
@@ -203,6 +258,7 @@ class FeatureContainer:
         self.cal_mq.trim_to_recent(retain_count)
         self.last_fx_prev_idx = self._rebase_retained_idx(self.last_fx_prev_idx, offset)
         self.last_fx_idx = self._rebase_retained_idx(self.last_fx_idx, offset)
+        self.last_top_price_anchor_id = self._rebase_retained_idx(self.last_top_price_anchor_id, offset)
         if self.last_fx_point is not None:
             point_idx = self._rebase_retained_idx(self.last_fx_point.index, offset)
             if point_idx < 0:
@@ -260,12 +316,15 @@ class FeatureContainer:
         row[Ft.ms3.value] = ms[last_s3_id] * dml_sign
         row[Ft.d_ml_ms3.value] = (ml[candidate_idx] - ms[last_s3_id]) * dml_sign
 
+        previous_dml_sign = torch.tensor(-1.0 if self.last_fx_point is not None and self.last_fx_point.is_top else 1.0, dtype=torch.float32)
         dt_fx_prev = fx_idx - self.last_fx_idx
-        row[Ft.dml_fx_prev.value] = (ml[fx_idx] - ml[self.last_fx_idx]) * dml_sign
-        row[Ft.ml_slope_fx_prev.value] = row[Ft.dml_fx_prev.value] / max(dt_fx_prev, 1)
+        dml_fx_prev = (ml[fx_idx] - ml[self.last_fx_idx]) * previous_dml_sign
+        row[Ft.ml_slope_fx_prev.value] = dml_fx_prev / max(dt_fx_prev, 1)
         row[Ft.dt_fx_prev.value] = float(dt_fx_prev)
 
         anchor_id, anchor_price = self._find_current_price_anchor(last_s3_id, candidate_idx, is_top)
+        paired_top_anchor_id = None if is_top else self._find_next_top_price_anchor(candidate_idx)
+        bot_condition_anchor_id = None if is_top else (paired_top_anchor_id if paired_top_anchor_id is not None else self.last_top_price_anchor_id)
         row[Ft.cur_range.value] = (self.highs[candidate_idx] - self.lows[candidate_idx]) * 100 / anchor_price
         row[Ft.avg_range_s3_cur.value] = (self.highs[last_s3_id:candidate_idx + 1] - self.lows[last_s3_id:candidate_idx + 1]).mean() * 100 / anchor_price
         if is_top:
@@ -273,12 +332,25 @@ class FeatureContainer:
         else:
             row[Ft.dp_0_cur.value] = (self.highs[candidate_idx] - anchor_price) * 100 / anchor_price
 
-        self._fill_beichi_features(row, self.cal_ms, anchor_id, anchor_price, is_top, "s")
-        self._fill_beichi_features(row, self.cal_ml, anchor_id, anchor_price, is_top, "l")
-        self._fill_beichi_features(row, self.cal_mq, anchor_id, anchor_price, is_top, "q")
-        self._fill_m2_features(row, anchor_id, anchor_price, is_top)
+        self._fill_beichi_features(row, self.cal_ms, anchor_id, anchor_price, is_top, "s", bot_condition_anchor_id=bot_condition_anchor_id)
+        self._fill_beichi_features(row, self.cal_ml, anchor_id, anchor_price, is_top, "l", bot_condition_anchor_id=bot_condition_anchor_id)
+        row[Ft.dist2X_ml.value] = float(self.cal_ml.dist2X[fx_idx].item())
+        self._fill_beichi_features(row, self.cal_mq, anchor_id, anchor_price, is_top, "q", bot_condition_anchor_id=bot_condition_anchor_id)
+        self._fill_m2_features(row, anchor_id, anchor_price, is_top, bot_extrema_end_id=paired_top_anchor_id)
+        if is_top:
+            self.last_top_price_anchor_id = anchor_id
 
         return row
+
+    def _find_next_top_price_anchor(self, candidate_idx):
+        for point_idx in range(candidate_idx, len(self.cal_ml.macd_hist) - 1):
+            if not self._is_ml_fx(point_idx, top=True):
+                continue
+            top_candidate_idx = point_idx + 1
+            last_s3_id = self._find_last_same_s_fx(point_idx, True)
+            anchor_id, _ = self._find_current_price_anchor(last_s3_id, top_candidate_idx, True)
+            return anchor_id
+        return None
 
     def _find_last_same_s_fx(self, fx_idx, is_top):
         macd = self.cal_ms.macd_hist
@@ -308,29 +380,41 @@ class FeatureContainer:
                 return idx
         return -1
 
-    def _init_last_fx_state(self):
+    def _rebuild_feature_state(self):
         self.last_fx_prev_idx = -1
-        self.last_fx_idx = self._init_last_fx_idx()
+        self.last_fx_idx = -1
         self.last_fx_row = None
         self.last_fx_point = None
-        if self.last_fx_idx < 0 or self.last_fx_idx + 1 >= len(self.cal_ml.macd_hist):
-            return
+        self.last_top_price_anchor_id = None
 
-        previous_fx_idx = self._find_previous_ml_fx_idx(self.last_fx_idx)
-        if previous_fx_idx < 0:
-            return
+        for candidate_idx in range(2, len(self.cal_ml.macd_hist)):
+            point_idx = candidate_idx - 1
+            is_top = self._is_ml_fx(point_idx, top=True)
+            is_bottom = self._is_ml_fx(point_idx, top=False)
+            if not is_top and not is_bottom:
+                continue
 
-        is_top = self._is_ml_fx(self.last_fx_idx, top=True)
-        original_last_fx_idx = self.last_fx_idx
-        self.last_fx_idx = previous_fx_idx
-        row = self._build_x_row(original_last_fx_idx + 1, is_top)
-        self.features[original_last_fx_idx + 1] = row
+            point_type = self._get_point_type(point_idx, is_top)
+            point = FeaturePoint(index=point_idx, point_type=point_type, is_top=is_top)
+            if self.last_fx_point is None:
+                self.last_fx_idx = point_idx
+                self.last_fx_point = point
+                if is_top:
+                    self._update_last_top_price_anchor(candidate_idx)
+                continue
 
-        point_type = self._get_point_type(original_last_fx_idx, is_top)
-        self.last_fx_prev_idx = previous_fx_idx
-        self.last_fx_idx = original_last_fx_idx
-        self.last_fx_row = row.clone()
-        self.last_fx_point = FeaturePoint(index=original_last_fx_idx, point_type=point_type, is_top=is_top)
+            row = self._build_x_row(candidate_idx, is_top)
+            self.features[candidate_idx] = row
+            self.last_fx_prev_idx = self.last_fx_idx
+            self.last_fx_idx = point_idx
+            self.last_fx_row = row.clone()
+            self.last_fx_point = point
+
+    def _update_last_top_price_anchor(self, candidate_idx):
+        point_idx = candidate_idx - 1
+        last_s3_id = self._find_last_same_s_fx(point_idx, True)
+        anchor_id, _ = self._find_current_price_anchor(last_s3_id, candidate_idx, True)
+        self.last_top_price_anchor_id = anchor_id
 
     def _get_previous_label_known(self, previous_point, current_point):
         if previous_point.point_type == TradingPointType.T3 and current_point.point_type == TradingPointType.T3:
@@ -338,8 +422,153 @@ class FeatureContainer:
         if previous_point.point_type == TradingPointType.T3 and current_point.point_type == TradingPointType.T1:
             return 0
         if previous_point.point_type == TradingPointType.T1 and current_point.point_type == TradingPointType.T3:
-            return self._is_previous_t1_known_positive(previous_point, current_point)
+            return self._is_previous_t1_passive_stop_known(previous_point, current_point)
         return 0
+
+    def _is_previous_t1_extreme_known(self, previous_point, current_point):
+        if previous_point.index < 1 or current_point.index <= previous_point.index:
+            return 0
+
+        previous_candidate_idx = previous_point.index + 1
+        current_candidate_idx = current_point.index + 1
+        if current_candidate_idx >= len(self.cal_ml.macd_hist):
+            current_candidate_idx = len(self.cal_ml.macd_hist) - 1
+
+        extreme_idx = self._current_field_extreme_idx(current_candidate_idx, current_point.is_top)
+        return int(extreme_idx is not None and previous_candidate_idx < extreme_idx <= current_candidate_idx)
+
+    def _current_field_extreme_idx(self, current_idx, is_top):
+        cross_idx = self._find_last_zero_axis_cross(current_idx, up=is_top)
+        if cross_idx is None:
+            return None
+
+        if is_top:
+            return cross_idx + int(torch.argmax(self.highs[cross_idx:current_idx + 1]).item())
+        return cross_idx + int(torch.argmin(self.lows[cross_idx:current_idx + 1]).item())
+
+    def _find_last_zero_axis_cross(self, end_idx, up):
+        ml = self.cal_ml.macd_hist
+        for idx in range(end_idx, 0, -1):
+            prev = ml[idx - 1]
+            curr = ml[idx]
+            if up:
+                if prev <= 0 and curr > 0:
+                    return idx
+            elif prev >= 0 and curr < 0:
+                return idx
+        return None
+
+    def _is_previous_t1_passive_stop_known(self, previous_point, current_point):
+        return self._is_previous_t1_extreme_known(previous_point, current_point)
+
+    def _get_passive_stop_ids1(self):
+        if self._passive_stop_ids1_cache is not None and self._passive_stop_ids1_cache_len == len(self.cal_ml.macd_hist):
+            return self._passive_stop_ids1_cache
+
+        passive_stop_ids1 = self._calculate_passive_stop_ids1()
+        self._passive_stop_ids1_cache = passive_stop_ids1
+        self._passive_stop_ids1_cache_len = len(self.cal_ml.macd_hist)
+        return passive_stop_ids1
+
+    def _calculate_passive_stop_ids1(self):
+        n = len(self.cal_ml.macd_hist)
+        passive_stop_ids1 = torch.zeros((n,), dtype=torch.long)
+        if n == 0 or self.cal_ml.all_Xs.numel() < 2:
+            return passive_stop_ids1
+
+        dw_s, dw_e, up_s, up_e, _ = self.cal_ml.get_up_dw_X_s_e()
+        if dw_s.numel() == 0 or up_s.numel() == 0:
+            return passive_stop_ids1
+
+        trend_bot_start = get_slice_extrema_dist(self.lows, dw_s, dw_e, min_extrema=True) + dw_s
+        trend_top_start = get_slice_extrema_dist(self.highs, up_s, up_e, min_extrema=False) + up_s
+        top_fx_mask, bot_fx_mask = self._get_ml_fx_masks(n)
+        trend_bot_start = self._adjust_trend_start_to_ml_fx(trend_bot_start, bot_fx_mask, top_fx_mask)
+        trend_top_start = self._adjust_trend_start_to_ml_fx(trend_top_start, top_fx_mask, bot_fx_mask)
+
+        passive_stop_ids1[dw_e - 1] = dw_e
+        passive_stop_ids1[up_e - 1] = up_e
+        extrema_values = torch.zeros((n,), dtype=torch.float32)
+        extrema_values[dw_s] = self.lows[dw_s]
+        extrema_values[up_s] = self.highs[up_s]
+
+        if int(dw_s[0].item()) < int(up_s[0].item()):
+            passive_stop_ids1[:dw_s[0]] = dw_s[0]
+            extrema_values[:dw_s[0]] = self.lows[dw_s[0]]
+        else:
+            passive_stop_ids1[:up_s[0]] = up_s[0]
+            extrema_values[:up_s[0]] = self.highs[up_s[0]]
+
+        if int(dw_s[-1].item()) > int(up_s[-1].item()):
+            passive_stop_ids1[dw_s[-1]:] = n - 1
+            extrema_values[dw_s[-1]:] = self.lows[dw_s[-1]]
+        else:
+            passive_stop_ids1[up_s[-1]:] = n - 1
+            extrema_values[up_s[-1]:] = self.highs[up_s[-1]]
+
+        dist = 1
+        while True:
+            next_check = dw_s + dist
+            next_check = next_check[next_check <= trend_bot_start]
+            if next_check.numel() == 0:
+                break
+            update_extrema = self.lows[next_check] < extrema_values[next_check - 1]
+            extrema_values[next_check] = torch.where(update_extrema, self.lows[next_check], extrema_values[next_check - 1])
+            passive_stop_ids1[next_check[update_extrema] - 1] = next_check[update_extrema]
+            dist += 1
+
+        dist = 1
+        while True:
+            next_check = up_s + dist
+            next_check = next_check[next_check <= trend_top_start]
+            if next_check.numel() == 0:
+                break
+            update_extrema = self.highs[next_check] > extrema_values[next_check - 1]
+            extrema_values[next_check] = torch.where(update_extrema, self.highs[next_check], extrema_values[next_check - 1])
+            passive_stop_ids1[next_check[update_extrema] - 1] = next_check[update_extrema]
+            dist += 1
+
+        while True:
+            next_check = ((passive_stop_ids1[:-1] == 0) & (passive_stop_ids1[1:] != 0)).nonzero(as_tuple=True)[0]
+            if next_check.numel() == 0:
+                break
+            passive_stop_ids1[next_check] = passive_stop_ids1[next_check + 1]
+
+        return passive_stop_ids1
+
+    def _get_ml_fx_masks(self, n):
+        top_fx_mask = torch.zeros(n, dtype=torch.bool)
+        bot_fx_mask = torch.zeros(n, dtype=torch.bool)
+        for idx in range(1, n - 1):
+            top_fx_mask[idx] = self._is_ml_fx(idx, top=True)
+            bot_fx_mask[idx] = self._is_ml_fx(idx, top=False)
+        return top_fx_mask, bot_fx_mask
+
+    @staticmethod
+    def _adjust_trend_start_to_ml_fx(trend_start, fx_same, fx_oppo):
+        trend_start = trend_start.clone()
+        n = fx_same.shape[0]
+        same_indices = fx_same.nonzero(as_tuple=True)[0]
+        oppo_indices = fx_oppo.nonzero(as_tuple=True)[0]
+        if same_indices.numel() == 0:
+            return trend_start
+
+        adjusted = trend_start.clone()
+        for row_idx in range(trend_start.numel()):
+            start = int(trend_start[row_idx].item())
+            next_same_pos = torch.searchsorted(same_indices, torch.tensor(start), right=False)
+            next_oppo_pos = torch.searchsorted(oppo_indices, torch.tensor(start), right=False) if oppo_indices.numel() else torch.tensor(0)
+
+            next_same = int(same_indices[next_same_pos].item()) if int(next_same_pos.item()) < same_indices.numel() else n - 1
+            next_oppo = int(oppo_indices[next_oppo_pos].item()) if oppo_indices.numel() and int(next_oppo_pos.item()) < oppo_indices.numel() else n - 1
+            if next_same <= next_oppo:
+                adjusted[row_idx] = next_same
+                continue
+
+            prev_same_pos = torch.searchsorted(same_indices, torch.tensor(start), right=False) - 1
+            adjusted[row_idx] = same_indices[prev_same_pos] if int(prev_same_pos.item()) >= 0 else same_indices[0]
+        trend_start = adjusted
+        return trend_start
 
     def _is_previous_t1_known_positive(self, previous_point, current_point):
         if self.last_fx_prev_idx < 0:
@@ -369,7 +598,7 @@ class FeatureContainer:
         anchor_id = last_s3_id + int(torch.argmin(self.lows[last_s3_id:candidate_idx + 1]).item())
         return anchor_id, self.lows[anchor_id]
 
-    def _fill_beichi_features(self, row, cal, anchor_id, anchor_price, is_top, level):
+    def _fill_beichi_features(self, row, cal, anchor_id, anchor_price, is_top, level, bot_condition_anchor_id=None):
         cols = self._beichi_columns(level)
         start_x = anchor_id - int(cal.dist2X[anchor_id].item())
         
@@ -388,13 +617,19 @@ class FeatureContainer:
                 row[cols["dt_0_F"]] = float(anchor_id - min_a + 1)
                 id_1 = min_a
         else:
-            if macd_at_anchor < 0:
+            bot_condition_macd = macd_at_anchor
+            if bot_condition_anchor_id is not None and bot_condition_anchor_id >= 0:
+                bot_condition_macd = cal.macd_hist[bot_condition_anchor_id]
+            if bot_condition_macd < 0:
                 row[cols["dp_0_F"]] = (anchor_price - self.lows[min_a]) / price_range
                 row[cols["dt_0_F"]] = float(anchor_id - min_a + 1)
-                id_1 = int(cal.prevF_prA_ids[anchor_id].item())
             else:
                 row[cols["dp_0_F"]] = -(anchor_price - self.highs[max_a]) / price_range
                 row[cols["dt_0_F"]] = float(anchor_id - max_a + 1)
+
+            if macd_at_anchor < 0:
+                id_1 = int(cal.prevF_prA_ids[anchor_id].item())
+            else:
                 id_1 = max_a
 
         if id_1 < 0 or id_1 >= cal.prevF_prA_ids.numel():
@@ -421,7 +656,7 @@ class FeatureContainer:
 
         row[cols["dp_01"]] = dp_01 * 100 / anchor_price
         row[cols["dp_21"]] = dp_21 * 100 / anchor_price
-        row[cols["dp_01_21"]] = dp_01 / max(dp_21 , 0) + 1
+        row[cols["dp_01_21"]] = dp_01 / (max(dp_21, 0) + 1)
         if level == "l":
             row[Ft.dist2X_ml.value] = float(cal.dist2X[anchor_id].item())
 
@@ -456,13 +691,12 @@ class FeatureContainer:
             "dt_0_F": Ft.dt_q_0_F.value,
         }
 
-    def _fill_m2_features(self, row, anchor_id, anchor_price, is_top):
+    def _fill_m2_features(self, row, anchor_id, anchor_price, is_top, bot_extrema_end_id=None):
         dt0, change_type = self._find_pr_last_meet(anchor_id, anchor_price)
         row[Ft.M2_dt0.value] = float(dt0)
-        if dt0 == MAX_LOOKUP_LEN + 1:
+        m2_id = anchor_id - dt0
+        if m2_id < 0:
             return
-
-        m2_id = max(anchor_id - dt0, 0)
         if is_top:
             if change_type == 1:
                 extrema_id = m2_id + int(torch.argmax(self.highs[m2_id:anchor_id]).item())
@@ -471,35 +705,41 @@ class FeatureContainer:
                 extrema_id = m2_id + int(torch.argmin(self.lows[m2_id:anchor_id]).item())
                 row[Ft.M2_dp0.value] = -(self.lows[extrema_id] - anchor_price) / anchor_price
         else:
+            extrema_end_id = anchor_id
+            if bot_extrema_end_id is not None and bot_extrema_end_id > m2_id:
+                extrema_end_id = bot_extrema_end_id
             if change_type == -1:
-                extrema_id = m2_id + int(torch.argmin(self.lows[m2_id:anchor_id]).item())
+                extrema_id = m2_id + int(torch.argmin(self.lows[m2_id:extrema_end_id]).item())
                 row[Ft.M2_dp0.value] = (self.lows[extrema_id] - anchor_price) / anchor_price
             else:
-                extrema_id = m2_id + int(torch.argmax(self.highs[m2_id:anchor_id]).item())
+                extrema_id = m2_id + int(torch.argmax(self.highs[m2_id:extrema_end_id]).item())
                 row[Ft.M2_dp0.value] = (self.highs[extrema_id] - anchor_price) / anchor_price
 
     def _find_pr_last_meet(self, anchor_id, anchor_price):
         cal = self.cal_ms
         interp_pr = cal.interp_pr
-        start = max(anchor_id - MAX_LOOKUP_LEN, 0)
-        if start >= anchor_id - 1:
+        start_offset = max(-MAX_LOOKUP_LEN, -anchor_id)
+        if start_offset >= -1:
             return MAX_LOOKUP_LEN + 1, 0
 
         prev_anchor_id = int(cal.prevF_prA_ids[anchor_id].item())
         prev_anchor_price = interp_pr[prev_anchor_id]
 
-        def price_at(idx):
-            if idx > prev_anchor_id:
-                ratio = (idx - anchor_id) / (prev_anchor_id - anchor_id)
-                return anchor_price + ratio * (prev_anchor_price - anchor_price)
-            return interp_pr[idx]
+        offsets = torch.arange(start_offset, 0, dtype=torch.long)
+        indices = anchor_id + offsets
+        prices = interp_pr[indices].clone()
+        interpolate_mask = indices > prev_anchor_id
+        if interpolate_mask.any():
+            ratios = offsets[interpolate_mask].to(torch.float32) / float(prev_anchor_id - anchor_id)
+            prices[interpolate_mask] = anchor_price + ratios * (prev_anchor_price - anchor_price)
 
-        right_diff = price_at(anchor_id - 1) - anchor_price
-        for right_idx in range(anchor_id - 1, start, -1):
-            left_diff = price_at(right_idx - 1) - anchor_price
-            if left_diff * right_diff < 0 or right_diff == 0:
-                change_type = 1 if left_diff < 0 else -1
-                return anchor_id - right_idx, change_type
-            right_diff = left_diff
+        diff = prices - anchor_price
+        sign_changes = diff[:-1] * diff[1:] < 0
+        if bool(sign_changes.any()):
+            change_positions = torch.nonzero(sign_changes, as_tuple=True)[0]
+            last_change_pos = int(change_positions[-1].item()) + 1
+            offset = int(offsets[last_change_pos].item())
+            change_type = 1 if float(diff[last_change_pos - 1].item()) < 0 else -1
+            return -offset, change_type
 
         return MAX_LOOKUP_LEN + 1, 0

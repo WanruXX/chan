@@ -188,7 +188,6 @@ class MacdFeature:
         for idx in range(prev_anchor_id + 1, next_anchor_id):
             ratio = (idx - prev_anchor_id) / steps
             self.interp_pr[idx] = prev_price + ratio * (next_price - prev_price)
-            self.prevF_prA_ids[idx] = prev_anchor_id
 
     def update_macd_with_current(self, high, low, close):
         high = torch.as_tensor(high, dtype=torch.float32)
@@ -208,7 +207,7 @@ class MacdFeature:
             self.all_Xs = self._append_scalar(self.all_Xs, new_index, torch.long)
             self.last_x_type = cur_sign
             self.dist2X = self._append_scalar(self.dist2X, 0, torch.long)
-            last_val_prA_id = self.valid_prA_end
+            prev_anchor_id = int(self.prevF_prA_ids[prev_cross_id].item())
             if cur_sign > 0:
                 self.valid_prA_end = int(torch.argmin(self.lows[prev_cross_id:new_index]).item()) + prev_cross_id
                 self.interp_pr[self.valid_prA_end] = self.lows[self.valid_prA_end]
@@ -217,7 +216,7 @@ class MacdFeature:
                 self.valid_prA_end = int(torch.argmax(self.highs[prev_cross_id:new_index]).item()) + prev_cross_id
                 self.interp_pr[self.valid_prA_end] = self.highs[self.valid_prA_end]
                 self.prevF_prA_ids = self._append_scalar(self.prevF_prA_ids, self.valid_prA_end, torch.long)
-            self._fill_interp_between_anchors(last_val_prA_id, self.valid_prA_end)
+            self._fill_interp_between_anchors(prev_anchor_id, self.valid_prA_end)
         else:
             self.dist2X = self._append_scalar(self.dist2X, self.dist2X[-1] + 1, torch.long)
             self.prevF_prA_ids = self._append_scalar(self.prevF_prA_ids, self.prevF_prA_ids[-1], torch.long)                           

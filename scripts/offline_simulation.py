@@ -27,18 +27,19 @@ from chan.utils.utilities import StatusCode, TradeStatus
 
 INIT_BARS = 1440
 DEFAULT_TRADING_BARS = 1440 * 2
-DEFAULT_TAKER_FEE_RATE = Decimal("0.0005")
 
 
 @dataclass
 class SimulatedPosition:
     side: TradeStatus
     quantity: Decimal
+    order_size: int
     entry_price: Decimal
     entry_timestamp: int
     entry_balance: Decimal
     entry_fee: Decimal
     stop_loss_price: Decimal | None
+    take_profit_price: Decimal | None
     transition_type: str | None
     order_id: str
 
@@ -71,13 +72,12 @@ class SimulationStats:
 
 
 class OfflineRestApi:
-    def __init__(self, bars: list[dict[str, Any]], initial_balance: Decimal, cfg: Config, taker_fee_rate: Decimal):
+    def __init__(self, bars: list[dict[str, Any]], initial_balance: Decimal, cfg: Config):
         self.bars = bars
         self.cfg = cfg
-        self.taker_fee_rate = taker_fee_rate
         self.cursor = INIT_BARS
         self.balance = initial_balance
-        self.position: SimulatedPosition | None = None
+        self.positions: dict[str, SimulatedPosition] = {}
         self.order_seq = 0
         self.trade_log: list[SimulatedTrade] = []
         self.last_returned_bar: dict[str, Any] | None = None
@@ -96,20 +96,28 @@ class OfflineRestApi:
         return {self.cfg.gate_account_balance_field: str(self.balance)}
 
     def get_futures_order(self, order_id):
-        if self.position is None or self.last_returned_bar is None:
+        position = self.positions.get(order_id)
+        if position is None or self.last_returned_bar is None:
             return {"id": order_id, "status": "open"}
-        stop_loss_price = self.position.stop_loss_price
-        if stop_loss_price is None:
+        stop_loss_price = position.stop_loss_price
+        take_profit_price = position.take_profit_price
+        if stop_loss_price is None and take_profit_price is None:
             return {"id": order_id, "status": "open"}
 
         bar_low = Decimal(str(self.last_returned_bar["l"]))
         bar_high = Decimal(str(self.last_returned_bar["h"]))
-        if self.position.side == TradeStatus.LONG and bar_low <= stop_loss_price:
-            self._close_position(stop_loss_price, "gate_stop_loss")
+        if stop_loss_price is not None and position.side == TradeStatus.LONG and bar_low <= stop_loss_price:
+            self._close_position(order_id, stop_loss_price, "gate_stop_loss")
             return {"id": order_id, "status": "finished", "finish_as": "stop_loss", "is_close": True}
-        if self.position.side == TradeStatus.SHORT and bar_high >= stop_loss_price:
-            self._close_position(stop_loss_price, "gate_stop_loss")
+        if stop_loss_price is not None and position.side == TradeStatus.SHORT and bar_high >= stop_loss_price:
+            self._close_position(order_id, stop_loss_price, "gate_stop_loss")
             return {"id": order_id, "status": "finished", "finish_as": "stop_loss", "is_close": True}
+        if take_profit_price is not None and position.side == TradeStatus.LONG and bar_high >= take_profit_price:
+            self._close_position(order_id, take_profit_price, "gate_take_profit")
+            return {"id": order_id, "status": "finished", "finish_as": "take_profit", "is_close": True}
+        if take_profit_price is not None and position.side == TradeStatus.SHORT and bar_low <= take_profit_price:
+            self._close_position(order_id, take_profit_price, "gate_take_profit")
+            return {"id": order_id, "status": "finished", "finish_as": "take_profit", "is_close": True}
         return {"id": order_id, "status": "open"}
 
     def enter_long(self, decision: TradeDecision):
@@ -125,15 +133,15 @@ class OfflineRestApi:
         return self._close_from_decision(decision)
 
     def force_close_end(self):
-        if self.position is None:
-            return
-        self._close_position(self._current_close_price(), "end_of_simulation")
+        for order_id in list(self.positions):
+            self._close_position(order_id, self._current_close_price(), "end_of_simulation")
 
     def mark_to_market_equity(self):
-        if self.position is None:
-            return self.balance
         exit_price = self._current_close_price()
-        return self.balance + self._unrealized_pnl(exit_price) - self._fee_for(self.position.quantity, exit_price)
+        equity = self.balance
+        for position in self.positions.values():
+            equity += self._unrealized_pnl(position, exit_price) - self._fee_for(position.quantity, exit_price)
+        return equity
 
     def next_timestamp(self):
         if self.cursor >= len(self.bars):
@@ -148,37 +156,51 @@ class OfflineRestApi:
         self.balance -= entry_fee
         self.order_seq += 1
         order_id = f"sim-{self.order_seq}"
-        self.position = SimulatedPosition(
+        order_size = 1000 if side == TradeStatus.LONG else -1000
+        self.positions[order_id] = SimulatedPosition(
             side=side,
             quantity=quantity,
+            order_size=order_size,
             entry_price=price,
             entry_timestamp=self._current_timestamp(),
             entry_balance=self.balance,
             entry_fee=entry_fee,
             stop_loss_price=None if decision.stop_loss_price is None else Decimal(str(decision.stop_loss_price)),
+            take_profit_price=None if decision.take_profit_price is None else Decimal(str(decision.take_profit_price)),
             transition_type=decision.transition_type,
             order_id=order_id,
         )
-        return {"id": order_id, "status": "finished", "finish_as": "filled"}
+        return {"id": order_id, "status": "finished", "finish_as": "filled", "size": str(order_size)}
 
     def _close_from_decision(self, decision: TradeDecision):
-        if self.position is None:
+        order_id = decision.position_id
+        if order_id is None or order_id not in self.positions:
             return {"id": None, "status": "finished", "finish_as": "filled", "is_close": True}
         if decision.close_reason == "passive_sl" and decision.stop_loss_price is not None:
             exit_price = Decimal(str(decision.stop_loss_price))
         else:
             exit_price = self._current_close_price()
-        self._close_position(exit_price, decision.close_reason or "strategy_close")
+        self._close_position(order_id, exit_price, decision.close_reason or "strategy_close", self._close_fraction_for(decision, self.positions[order_id]))
         self.order_seq += 1
         return {"id": f"sim-{self.order_seq}", "status": "finished", "finish_as": "filled", "is_close": True}
 
-    def _close_position(self, exit_price: Decimal, reason: str):
-        if self.position is None:
+    def _close_fraction_for(self, decision: TradeDecision, position: SimulatedPosition):
+        if decision.close_fraction is not None:
+            return Decimal(str(decision.close_fraction))
+        if decision.order_size is not None and position.order_size:
+            return min(Decimal("1"), abs(Decimal(decision.order_size) / Decimal(position.order_size)))
+        return Decimal("1")
+
+    def _close_position(self, order_id: str, exit_price: Decimal, reason: str, fraction: Decimal = Decimal("1")):
+        position = self.positions.get(order_id)
+        if position is None:
             return
-        position = self.position
-        gross_pnl = self._unrealized_pnl(exit_price)
-        exit_fee = self._fee_for(position.quantity, exit_price)
-        net_pnl = gross_pnl - position.entry_fee - exit_fee
+        fraction = max(Decimal("0"), min(Decimal("1"), fraction))
+        closing_quantity = position.quantity * fraction
+        closing_entry_fee = position.entry_fee * fraction
+        gross_pnl = self._unrealized_pnl(position, exit_price, closing_quantity)
+        exit_fee = self._fee_for(closing_quantity, exit_price)
+        net_pnl = gross_pnl - closing_entry_fee - exit_fee
         self.balance += gross_pnl - exit_fee
         self.trade_log.append(
             SimulatedTrade(
@@ -187,9 +209,9 @@ class OfflineRestApi:
                 exit_time=self._current_timestamp(),
                 entry_price=position.entry_price,
                 exit_price=exit_price,
-                quantity=position.quantity,
+                quantity=closing_quantity,
                 gross_pnl=gross_pnl,
-                entry_fee=position.entry_fee,
+                entry_fee=closing_entry_fee,
                 exit_fee=exit_fee,
                 net_pnl=net_pnl,
                 balance_after=self.balance,
@@ -197,16 +219,31 @@ class OfflineRestApi:
                 transition_type=position.transition_type,
             )
         )
-        self.position = None
+        if fraction >= 1:
+            self.positions.pop(order_id, None)
+            return
+        self.positions[order_id] = SimulatedPosition(
+            side=position.side,
+            quantity=position.quantity - closing_quantity,
+            order_size=int(position.order_size * (Decimal("1") - fraction)),
+            entry_price=position.entry_price,
+            entry_timestamp=position.entry_timestamp,
+            entry_balance=position.entry_balance,
+            entry_fee=position.entry_fee - closing_entry_fee,
+            stop_loss_price=position.stop_loss_price,
+            take_profit_price=position.take_profit_price,
+            transition_type=position.transition_type,
+            order_id=position.order_id,
+        )
 
-    def _unrealized_pnl(self, exit_price: Decimal):
-        assert self.position is not None
-        if self.position.side == TradeStatus.LONG:
-            return (exit_price - self.position.entry_price) * self.position.quantity
-        return (self.position.entry_price - exit_price) * self.position.quantity
+    def _unrealized_pnl(self, position: SimulatedPosition, exit_price: Decimal, quantity: Decimal | None = None):
+        quantity = position.quantity if quantity is None else quantity
+        if position.side == TradeStatus.LONG:
+            return (exit_price - position.entry_price) * quantity
+        return (position.entry_price - exit_price) * quantity
 
     def _fee_for(self, quantity: Decimal, price: Decimal):
-        return abs(quantity * price) * self.taker_fee_rate
+        return abs(quantity * price) * Decimal(str(self.cfg.gate_taker_fee_rate))
 
     def _current_close_price(self):
         if self.last_returned_bar is not None:
@@ -262,7 +299,7 @@ def load_bars(path: Path):
     return bars
 
 
-def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal, taker_fee_rate: Decimal, verbose=False):
+def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal, taker_fee_rate: Decimal | None, verbose=False):
     bars = load_bars(data_path)
     required_bars = INIT_BARS + trading_bars
     if len(bars) < required_bars:
@@ -270,9 +307,11 @@ def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal,
 
     cfg = Config()
     cfg.gate_order_status_check_interval_seconds = 0
+    if taker_fee_rate is not None:
+        cfg.gate_taker_fee_rate = float(taker_fee_rate)
     logger = build_logger(verbose=verbose)
     feature_container = FeatureContainer(logger, cfg)
-    api = OfflineRestApi(bars[:required_bars], initial_balance, cfg, taker_fee_rate)
+    api = OfflineRestApi(bars[:required_bars], initial_balance, cfg)
     executor = TradingExecutor(feature_container, None, api, cfg, logger)
     stats = SimulationStats()
 
@@ -298,7 +337,7 @@ def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal,
                 stats.exits[decision.close_reason or "strategy_close"] += 1
 
         open_equity = api.mark_to_market_equity()
-        had_open_position = api.position is not None
+        had_open_position = bool(api.positions)
         api.force_close_end()
         if had_open_position:
             stats.exits["end_of_simulation"] += 1
@@ -312,7 +351,10 @@ def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal,
         "initial_balance": initial_balance,
         "final_balance": api.balance,
         "open_equity_before_forced_close": open_equity,
-        "taker_fee_rate": taker_fee_rate,
+        "position_fraction": Decimal(str(cfg.gate_entry_balance_fraction)),
+        "leverage": cfg.gate_leverage,
+        "maker_fee_rate": Decimal(str(cfg.gate_maker_fee_rate)),
+        "taker_fee_rate": Decimal(str(cfg.gate_taker_fee_rate)),
         "stats": stats,
         "trades": api.trade_log,
     }
@@ -333,6 +375,9 @@ def print_report(result):
     print(f"Initial balance: {initial_balance:.6f} USDT")
     print(f"Final balance: {final_balance:.6f} USDT")
     print(f"PnL: {pnl:.6f} USDT ({return_pct:.4f}%)")
+    print(f"Position fraction: {(result['position_fraction'] * Decimal('100')):.2f}%")
+    print(f"Leverage: {result['leverage']}x")
+    print(f"Maker fee rate: {(result['maker_fee_rate'] * Decimal('100')):.4f}% per fill")
     print(f"Taker fee rate: {(result['taker_fee_rate'] * Decimal('100')):.4f}% per fill")
     print(f"Refreshes: {stats.refreshes}")
     print(f"FX events: {stats.fx_events}")
@@ -366,7 +411,7 @@ def parse_args():
         help="Path to the recorded Gate.io kline JSON response.",
     )
     parser.add_argument("--initial-balance", type=Decimal, default=Decimal("100"), help="Starting simulated futures balance in USDT.")
-    parser.add_argument("--taker-fee-rate", type=Decimal, default=DEFAULT_TAKER_FEE_RATE, help="Taker fee rate per market fill, e.g. 0.0005 for 0.05%.")
+    parser.add_argument("--taker-fee-rate", type=Decimal, default=None, help="Override taker fee rate per market fill. Defaults to Config.gate_taker_fee_rate.")
     parser.add_argument("--trading-bars", type=int, default=DEFAULT_TRADING_BARS, help="Number of post-init one-minute bars to trade.")
     parser.add_argument("--verbose", action="store_true", help="Show executor logs while running.")
     return parser.parse_args()
