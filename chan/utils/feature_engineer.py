@@ -16,6 +16,7 @@ from chan.utils.utilities import (
 )
 from chan.utils.macd_calculator import MacdFeature
 from chan.utils.bollinger_calculator import BollingerFeature
+from chan.utils.macro_feature_calculator import MacroRecent4hFeature
 from chan.config.settings import Config
 
 
@@ -38,6 +39,7 @@ class FeatureContainer:
         self.cal_ml = MacdFeature(cfg.macd_l_param, track_fx=True)
         self.cal_mq = MacdFeature(cfg.macd_q_param)
         self.cal_boll_l = BollingerFeature(cfg.boll_l_param)
+        self.cal_macro = MacroRecent4hFeature()
         self.last_fx_prev_idx = -1
         self.last_fx_idx = -1
         self.last_fx_row = None
@@ -208,6 +210,9 @@ class FeatureContainer:
 
         point_type = self._get_point_type(point_idx, is_top)
         point = FeaturePoint(index=point_idx, point_type=point_type, is_top=is_top)
+        macro = self.cal_macro.update(
+            self.timestamps[candidate_idx], row, is_top, point_type == TradingPointType.T1,
+        )
         previous_features = None if self.last_fx_row is None else self.last_fx_row.unsqueeze(0)
         previous_points = () if self.last_fx_point is None else (self.last_fx_point,)
         previous_label_known = None
@@ -229,6 +234,7 @@ class FeatureContainer:
             previous_features=previous_features,
             previous_points=previous_points,
             previous_label_known=previous_label_known,
+            macro_recent_4h=macro,
         )
 
     def _ensure_feature_rows(self, row_count):
@@ -412,6 +418,7 @@ class FeatureContainer:
         return -1
 
     def _rebuild_feature_state(self):
+        self.cal_macro = MacroRecent4hFeature()
         self.last_fx_prev_idx = -1
         self.last_fx_idx = -1
         self.last_fx_row = None
@@ -433,6 +440,9 @@ class FeatureContainer:
 
             row = self._build_local_feature_row(candidate_idx, is_top)
             self.features[candidate_idx] = row
+            self.cal_macro.update(
+                self.timestamps[candidate_idx], row, is_top, point_type == TradingPointType.T1,
+            )
             self.last_fx_prev_idx = self.last_fx_idx
             self.last_fx_idx = point_idx
             self.last_fx_row = row.clone()

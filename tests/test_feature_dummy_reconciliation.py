@@ -65,3 +65,10 @@ def test_true_kline_replaces_dummy_and_rebuilds_macd_features(monkeypatch):
         BollingerBandsCalculator(container.cfg.boll_l_param).calculate(container.closes),
         equal_nan=True,
     )
+    history = list(container.cal_macro.history)
+    container.init_features()
+    rebuilt = list(container.cal_macro.history)
+    assert len(rebuilt) == len(history)
+    for actual, expected in zip(rebuilt, history):
+        assert actual[:2] == expected[:2]
+        torch.testing.assert_close(actual[2], expected[2])

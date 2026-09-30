@@ -3,7 +3,7 @@ import datetime
 from dataclasses import dataclass
 import torch
 
-from hsvcm_features import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft
+from hsvcm_features import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft, MacroRecent4hResult
 
 
 SEC_IN_MIN = 60
@@ -123,6 +123,7 @@ class FeatureCalculationResult:
     previous_features: torch.Tensor | None = None
     previous_points: tuple[FeaturePoint, ...] = ()
     previous_label_known: torch.Tensor | None = None
+    macro_recent_4h: MacroRecent4hResult | None = None
     
     
 def get_slice_extrema_dist(m, m1, m2, min_extrema=True):
