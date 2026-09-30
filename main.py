@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from chan.config.settings import Config
 from chan.gateio_api import GateIoFuturesRestApi
+from chan.models.model_loader import load_decision_model
 from chan.trading_executor import TradingExecutor
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.logging_utils import setup_runtime_logger
@@ -15,9 +16,10 @@ from chan.utils.utilities import SEC_IN_MIN, TradeStatus
 def main():
 	cfg = _load_runtime_config()
 	logger = setup_runtime_logger(cfg)
+	model = load_decision_model(cfg)
 	rest_api = GateIoFuturesRestApi(cfg, logger=logger)
 	feature_container = FeatureContainer(logger, cfg)
-	executor = TradingExecutor(feature_container, None, rest_api, cfg, logger)
+	executor = TradingExecutor(feature_container, model, rest_api, cfg, logger)
 
 	print(f"Starting live trader for {cfg.gate_contract} on Gate.io futures.")
 	print(f"Runtime environment: {_runtime_env_name()}")
@@ -75,6 +77,13 @@ def _print_decision(decision, executor):
 	timestamp = _latest_timestamp_text(executor)
 	if decision.system_status.name != "RUNNING":
 		print(f"[{timestamp}] system_status={decision.system_status.name}")
+		return
+	if decision.action_index is not None:
+		print(
+			f"[{timestamp}] transition={decision.transition_type} action_index={decision.action_index} "
+			f"enter_requested={decision.should_enter} status={decision.trade_status.name} "
+			f"limit={decision.entry_price} tp={decision.take_profit_price} sl={decision.stop_loss_price}"
+		)
 		return
 	if decision.should_close or decision.should_enter:
 		print(

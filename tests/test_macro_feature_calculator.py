@@ -51,7 +51,6 @@ def test_container_rebuild_records_only_t1_and_live_result_exposes_macro(monkeyp
     monkeypatch.setattr(
         container, "_build_local_feature_row", lambda candidate_idx, is_top: torch.full((LOCAL_FEAT_NUM,), float(candidate_idx)),
     )
-    monkeypatch.setattr(container, "_get_previous_label_known", lambda previous, current: 0)
     container._rebuild_feature_state()
     assert [timestamp for timestamp, _, _ in container.cal_macro.history] == [180, 300]
     assert container.get_current_x().macro_recent_4h is None

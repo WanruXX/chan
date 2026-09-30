@@ -21,8 +21,7 @@ def test_signal_indexing_and_shared_formulas(monkeypatch):
     highs = closes + 1 + 0.3 * torch.cos(positions / 7)
     lows = closes - 1 - 0.2 * torch.sin(positions / 11)
     volumes = 1 + positions.remainder(13) / 4
-    monkeypatch.setattr(live_features, "MAX_LOOKUP_LEN", 64)
-    container = live_features.FeatureContainer(logging.getLogger(__name__), Config())
+    container = live_features.FeatureContainer(logging.getLogger(__name__), Config(max_lookup_len=64))
     container._set_batch(KlineTensorBatch(
         (positions * 60).long(), lows, highs, closes, closes, volumes,
     ))

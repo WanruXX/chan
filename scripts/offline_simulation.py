@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 
 import chan.utils.feature_engineer as feature_engineer_module
 from chan.config.settings import Config
+from chan.models.model_loader import load_decision_model
 from chan.trading_executor import TradeDecision, TradingExecutor
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.utilities import StatusCode, TradeStatus
@@ -95,14 +96,20 @@ class OfflineRestApi:
     def get_futures_account(self):
         return {self.cfg.gate_account_balance_field: str(self.balance)}
 
+    def get_execution_time(self):
+        return self._current_timestamp()
+
     def get_futures_order(self, order_id):
         position = self.positions.get(order_id)
-        if position is None or self.last_returned_bar is None:
-            return {"id": order_id, "status": "open"}
+        if position is None:
+            return {"id": order_id, "status": "finished", "finish_as": "filled", "is_close": True}
+        filled_order = {"id": order_id, "status": "finished", "finish_as": "filled", "size": str(position.order_size), "left": "0"}
+        if self.last_returned_bar is None:
+            return filled_order
         stop_loss_price = position.stop_loss_price
         take_profit_price = position.take_profit_price
         if stop_loss_price is None and take_profit_price is None:
-            return {"id": order_id, "status": "open"}
+            return filled_order
 
         bar_low = Decimal(str(self.last_returned_bar["l"]))
         bar_high = Decimal(str(self.last_returned_bar["h"]))
@@ -118,7 +125,7 @@ class OfflineRestApi:
         if take_profit_price is not None and position.side == TradeStatus.SHORT and bar_low <= take_profit_price:
             self._close_position(order_id, take_profit_price, "gate_take_profit")
             return {"id": order_id, "status": "finished", "finish_as": "take_profit", "is_close": True}
-        return {"id": order_id, "status": "open"}
+        return filled_order
 
     def enter_long(self, decision: TradeDecision):
         return self._enter_position(TradeStatus.LONG, decision)
@@ -149,10 +156,17 @@ class OfflineRestApi:
         return int(self.bars[self.cursor]["t"])
 
     def _enter_position(self, side: TradeStatus, decision: TradeDecision):
-        price = self._current_close_price()
+        rate = Decimal(str(self.cfg.stop_loss_rate))
+        if not rate.is_finite() or not Decimal("0") < rate < Decimal("1"):
+            raise ValueError("stop_loss_rate must be a fraction strictly between zero and one")
+        if decision.entry_price is None or decision.take_profit_price is None:
+            raise ValueError("Maker entry requires entry_price and take_profit_price")
+        price = Decimal(str(decision.entry_price))
+        if not price.is_finite() or price <= 0:
+            raise ValueError("entry_price must be positive and finite")
         notional = self.balance * Decimal(str(self.cfg.gate_entry_balance_fraction)) * Decimal(str(self.cfg.gate_leverage))
         quantity = notional / price
-        entry_fee = self._fee_for(quantity, price)
+        entry_fee = abs(quantity * price) * Decimal(str(self.cfg.gate_maker_fee_rate))
         self.balance -= entry_fee
         self.order_seq += 1
         order_id = f"sim-{self.order_seq}"
@@ -165,7 +179,7 @@ class OfflineRestApi:
             entry_timestamp=self._current_timestamp(),
             entry_balance=self.balance,
             entry_fee=entry_fee,
-            stop_loss_price=None if decision.stop_loss_price is None else Decimal(str(decision.stop_loss_price)),
+            stop_loss_price=price * (1 - rate if side == TradeStatus.LONG else 1 + rate),
             take_profit_price=None if decision.take_profit_price is None else Decimal(str(decision.take_profit_price)),
             transition_type=decision.transition_type,
             order_id=order_id,
@@ -176,17 +190,12 @@ class OfflineRestApi:
         order_id = decision.position_id
         if order_id is None or order_id not in self.positions:
             return {"id": None, "status": "finished", "finish_as": "filled", "is_close": True}
-        if decision.close_reason == "passive_sl" and decision.stop_loss_price is not None:
-            exit_price = Decimal(str(decision.stop_loss_price))
-        else:
-            exit_price = self._current_close_price()
+        exit_price = self._current_close_price()
         self._close_position(order_id, exit_price, decision.close_reason or "strategy_close", self._close_fraction_for(decision, self.positions[order_id]))
         self.order_seq += 1
         return {"id": f"sim-{self.order_seq}", "status": "finished", "finish_as": "filled", "is_close": True}
 
     def _close_fraction_for(self, decision: TradeDecision, position: SimulatedPosition):
-        if decision.close_fraction is not None:
-            return Decimal(str(decision.close_fraction))
         if decision.order_size is not None and position.order_size:
             return min(Decimal("1"), abs(Decimal(decision.order_size) / Decimal(position.order_size)))
         return Decimal("1")
@@ -310,9 +319,10 @@ def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal,
     if taker_fee_rate is not None:
         cfg.gate_taker_fee_rate = float(taker_fee_rate)
     logger = build_logger(verbose=verbose)
+    model = load_decision_model(cfg)
     feature_container = FeatureContainer(logger, cfg)
     api = OfflineRestApi(bars[:required_bars], initial_balance, cfg)
-    executor = TradingExecutor(feature_container, None, api, cfg, logger)
+    executor = TradingExecutor(feature_container, model, api, cfg, logger)
     stats = SimulationStats()
 
     with simulated_feature_clock(api):
@@ -327,7 +337,7 @@ def run_simulation(data_path: Path, trading_bars: int, initial_balance: Decimal,
                 continue
             if decision.feature_result.points:
                 stats.fx_events += 1
-            if decision.predictions:
+            if decision.action_index is not None:
                 stats.model_events += 1
                 if decision.transition_type is not None:
                     stats.prediction_events[decision.transition_type] += 1
@@ -388,7 +398,7 @@ def print_report(result):
     print(f"Prediction transition counts: {dict(stats.prediction_events)}")
 
     if not result["trades"]:
-        print("No trades were opened by the configured thresholds.")
+        print("No trades were opened. Action decoding is not connected yet.")
         return
 
     print("Trades:")

@@ -1,26 +1,6 @@
-﻿"""PyTorch models for quantitative analysis."""
+﻿"""Provisional decision-model boundary for live inference."""
 
-from chan.models.feature_encoders import (
-	EvidenceEncoderLive,
-	FtEncoder,
-	LiveModelArtifact,
-	extract_pickled_model,
-	load_live_model_artifacts_from_config,
-	load_live_model_artifact,
-	load_pickled_training_artifact,
-)
-from chan.models.ueim import FusionCore, FusionTwoUEIM, MLPBlock, UnifiedEvidenceInteractionModel
+from chan.models.decision_model import DecisionModel, build_decision_input
+from chan.models.model_loader import load_decision_model
 
-__all__ = [
-	"EvidenceEncoderLive",
-	"FtEncoder",
-	"LiveModelArtifact",
-	"MLPBlock",
-	"FusionCore",
-	"FusionTwoUEIM",
-	"UnifiedEvidenceInteractionModel",
-	"extract_pickled_model",
-	"load_live_model_artifact",
-	"load_live_model_artifacts_from_config",
-	"load_pickled_training_artifact",
-]
+__all__ = ["DecisionModel", "build_decision_input", "load_decision_model"]
