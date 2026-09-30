@@ -3,6 +3,8 @@ import datetime
 from dataclasses import dataclass
 import torch
 
+from hsvcm_features import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft
+
 
 SEC_IN_MIN = 60
 
@@ -10,56 +12,7 @@ def CURRENT_TIMESTAMP():
     return int(datetime.datetime.now().timestamp())
 
 
-class Ft(Enum):
-    vol_norm = 0
-    ms = 1
-    dms = 2
-    ml = 3
-    dml = 4
-    dml2 = 5
-    mq = 6
-    dmq = 7
-    dmq2 = 8
-
-    s3_slope_right = 9
-    ms3 = 10
-    d_ml_ms3 = 11
-    dt_fx_prev = 12
-    ml_slope_fx_prev = 13
-
-    dist2X_ml = 14
-    cur_range = 15
-    avg_range_s3_cur = 16
-    dp_0_cur = 17
-
-    dp_s_01 = 18
-    dp_s_02 = 19
-    dp_s_03 = 20
-    dp_s_21 = 21
-    dp_s_01_21 = 22
-    dp_s_0_F = 23
-    dt_s_0_F = 24
-
-    dp_l_01 = 25
-    dp_l_02 = 26
-    dp_l_03 = 27
-    dp_l_21 = 28
-    dp_l_01_21 = 29
-    dp_l_0_F = 30
-    dt_l_0_F = 31
-
-    dp_q_01 = 32
-    dp_q_02 = 33
-    dp_q_03 = 34
-    dp_q_21 = 35
-    dp_q_01_21 = 36
-    dp_q_0_F = 37
-    dt_q_0_F = 38
-
-    M2_dt0 = 39
-    M2_dp0 = 40
-
-FEAT_NUM = 41
+FEAT_NUM = LOCAL_FEAT_NUM
 
 class StatusCode(Enum):
     INIT = 0

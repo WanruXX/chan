@@ -4,6 +4,18 @@ Terminal runner for a Chan FX-driven ETH futures strategy using Gate.io REST API
 
 ## Setup
 
+Initialize the Jiushu submodule before running or installing Chan:
+
+```powershell
+git submodule update --init --recursive
+```
+
+Chan imports its feature enum, local feature count, feature groups, and discrete-feature
+metadata from Jiushu. `chan.utils.utilities` re-exports these definitions for existing
+callers; `FEAT_NUM` is an alias of Jiushu's `LOCAL_FEAT_NUM` (currently 53). The local
+tensor width excludes macro counts and model-output features. Computing the new local
+features and migrating legacy model artifacts are separate refactor steps.
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
