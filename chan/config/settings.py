@@ -10,8 +10,7 @@ class Config:
     macd_s_param: Tuple[int, int, int] = (8, 17, 9)
     macd_l_param: Tuple[int, int, int] = (24, 50, 27)
     macd_q_param: Tuple[int, int, int] = (72, 150, 81)
-
-    volume_scalar: float = 1e-6
+    boll_l_param: Tuple[int, float] = (20, 2)
 
     gate_host: str = "https://api.gateio.ws"
     gate_prefix: str = "/api/v4"

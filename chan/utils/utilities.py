@@ -62,14 +62,14 @@ class KlineBar:
     volume: float
 
     @classmethod
-    def from_kline_json(cls, entry, volume_scalar=1.0):
+    def from_kline_json(cls, entry):
         return cls(
             timestamp=int(entry["t"]),
             low=float(entry["l"]),
             high=float(entry["h"]),
             open=float(entry.get("o", entry["c"])),
             close=float(entry["c"]),
-            volume=float(entry["v"]) * volume_scalar,
+            volume=float(entry["v"]),
         )
 
 

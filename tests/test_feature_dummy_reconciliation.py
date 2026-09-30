@@ -2,11 +2,13 @@ import logging
 import math
 
 import pytest
+import torch
 
 import chan.utils.feature_engineer as feature_engineer
 from chan.config.settings import Config
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.utilities import StatusCode
+from hsvcm_indicators import BollingerBandsCalculator
 
 
 def _bar(timestamp, open_price, high, low, close, volume="1"):
@@ -38,6 +40,11 @@ def test_true_kline_replaces_dummy_and_rebuilds_macd_features(monkeypatch):
 
     assert container.upsert_dummy_kline(_bar(dummy_timestamp, previous_close, 105, 95, 104, volume="0")) == StatusCode.SYNC_SUCCESS
     dummy_macd_len = len(container.cal_ml.macd_hist)
+    torch.testing.assert_close(
+        container.cal_boll_l.bands,
+        BollingerBandsCalculator(container.cfg.boll_l_param).calculate(container.closes),
+        rtol=1e-5, atol=1e-4, equal_nan=True,
+    )
 
     update_status = container.update_with_new_kline([
         bars[-1],
@@ -50,6 +57,11 @@ def test_true_kline_replaces_dummy_and_rebuilds_macd_features(monkeypatch):
     assert container.highs[-1].item() == pytest.approx(103.0)
     assert container.lows[-1].item() == pytest.approx(97.0)
     assert container.closes[-1].item() == pytest.approx(102.0)
-    assert container.volumes[-1].item() == pytest.approx(2.0 * container.cfg.volume_scalar)
+    assert container.volumes[-1].item() == pytest.approx(2.0)
     assert len(container.cal_ml.macd_hist) == dummy_macd_len
     assert container.features.shape[0] == len(container.timestamps)
+    torch.testing.assert_close(
+        container.cal_boll_l.bands,
+        BollingerBandsCalculator(container.cfg.boll_l_param).calculate(container.closes),
+        equal_nan=True,
+    )
