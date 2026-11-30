@@ -29,8 +29,8 @@ class Config:
     macd_q_param: Tuple[int, int, int] = (72, 150, 81)
     boll_l_param: Tuple[int, float] = (20, 2)
     max_lookup_len: int = 60 * 24
-    stop_loss_rate: float = 0.0139
-    max_hold_len: int = 60 * 2
+    stop_loss_rate: float = 0.26
+    max_hold_len: int = 60 * 5
     model_pickle_path: str = os.path.join("chan", "models", "checkpoints", "decision_model.pkl")
 
     gate_host: str = "https://api.gateio.ws"
