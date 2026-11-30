@@ -2,7 +2,7 @@ import torch
 from chan.utils.utilities import get_slice_extrema_dist
 
 class MacdFeature:
-    def __init__(self, window_params):
+    def __init__(self, window_params, *, track_fx=False):
         fast, slow, signal = window_params
         self.fast_alpha = 2 / (fast + 1)
         self.slow_alpha = 2 / (slow + 1)
@@ -23,6 +23,12 @@ class MacdFeature:
         self.prevF_prA_ids = torch.empty(0, dtype=torch.long)
         self.valid_prA_end = None
         self.interp_pr = torch.empty(0, dtype=torch.float32)
+        self.track_fx = bool(track_fx)
+        self.fx_ids = torch.empty(0, dtype=torch.long)
+        self.fx_is_top = torch.empty(0, dtype=torch.bool)
+        self.fx_interval_extrema = torch.empty(0, dtype=torch.float32)
+        self.fx_count_at_signal = torch.empty(0, dtype=torch.long)
+        self.current_field_fx_count = 0
         
     @staticmethod
     def _append_scalar(values, scalar, dtype):
@@ -46,6 +52,36 @@ class MacdFeature:
         self.init_macd_raws(closes)
         self.init_dist2X_prA_interpolates(highs, lows)
         self.last_x_type = int(torch.sign(self.macd_hist[self.all_Xs[-1]]).item())
+        if self.track_fx:
+            self.fx_ids = torch.empty(0, dtype=torch.long)
+            self.fx_is_top = torch.empty(0, dtype=torch.bool)
+            self.fx_interval_extrema = torch.empty(0, dtype=torch.float32)
+            self.fx_count_at_signal = torch.zeros(len(self.macd_hist), dtype=torch.long)
+            self.current_field_fx_count = 0
+            for sample_idx in range(len(self.macd_hist)):
+                self._update_fx_state(sample_idx)
+
+    def _update_fx_state(self, sample_idx):
+        point_idx = sample_idx - 1
+        if point_idx >= 1:
+            left = self.macd_hist[point_idx] - self.macd_hist[point_idx - 1]
+            right = self.macd_hist[point_idx] - self.macd_hist[sample_idx]
+            if bool((left * right >= 0) & (right != 0)):
+                extremum = float("nan")
+                if self.fx_ids.numel():
+                    start = int(self.fx_ids[-1]) + 1
+                    prices = self.highs if right > 0 else self.lows
+                    interval = prices[start:sample_idx + 1]
+                    extremum = interval.max() if right > 0 else interval.min()
+                self.fx_interval_extrema = self._append_scalar(
+                    self.fx_interval_extrema, extremum, torch.float32,
+                )
+                self.fx_ids = self._append_scalar(self.fx_ids, point_idx, torch.long)
+                self.fx_is_top = self._append_scalar(self.fx_is_top, right > 0, torch.bool)
+                self.current_field_fx_count += 1
+                self.fx_count_at_signal[sample_idx] = self.current_field_fx_count
+        if self.dist2X[sample_idx] == 0:
+            self.current_field_fx_count = 0
     
     def init_macd_raws(self, closes):
         closes = torch.as_tensor(closes, dtype=torch.float32)
@@ -164,6 +200,12 @@ class MacdFeature:
         self.macd_hist = self.macd_hist[offset:]
         self.dist2X = self.dist2X[offset:]
         self.interp_pr = self.interp_pr[offset:]
+        if self.track_fx:
+            retained = self.fx_ids >= offset
+            self.fx_ids = self.fx_ids[retained] - offset
+            self.fx_is_top = self.fx_is_top[retained]
+            self.fx_interval_extrema = self.fx_interval_extrema[retained]
+            self.fx_count_at_signal = self.fx_count_at_signal[offset:]
 
         self.prevF_prA_ids = self.prevF_prA_ids[offset:] - offset
         self.prevF_prA_ids = torch.clamp(self.prevF_prA_ids, min=0)
@@ -188,7 +230,6 @@ class MacdFeature:
         for idx in range(prev_anchor_id + 1, next_anchor_id):
             ratio = (idx - prev_anchor_id) / steps
             self.interp_pr[idx] = prev_price + ratio * (next_price - prev_price)
-            self.prevF_prA_ids[idx] = prev_anchor_id
 
     def update_macd_with_current(self, high, low, close):
         high = torch.as_tensor(high, dtype=torch.float32)
@@ -208,7 +249,7 @@ class MacdFeature:
             self.all_Xs = self._append_scalar(self.all_Xs, new_index, torch.long)
             self.last_x_type = cur_sign
             self.dist2X = self._append_scalar(self.dist2X, 0, torch.long)
-            last_val_prA_id = self.valid_prA_end
+            prev_anchor_id = int(self.prevF_prA_ids[prev_cross_id].item())
             if cur_sign > 0:
                 self.valid_prA_end = int(torch.argmin(self.lows[prev_cross_id:new_index]).item()) + prev_cross_id
                 self.interp_pr[self.valid_prA_end] = self.lows[self.valid_prA_end]
@@ -217,7 +258,7 @@ class MacdFeature:
                 self.valid_prA_end = int(torch.argmax(self.highs[prev_cross_id:new_index]).item()) + prev_cross_id
                 self.interp_pr[self.valid_prA_end] = self.highs[self.valid_prA_end]
                 self.prevF_prA_ids = self._append_scalar(self.prevF_prA_ids, self.valid_prA_end, torch.long)
-            self._fill_interp_between_anchors(last_val_prA_id, self.valid_prA_end)
+            self._fill_interp_between_anchors(prev_anchor_id, self.valid_prA_end)
         else:
             self.dist2X = self._append_scalar(self.dist2X, self.dist2X[-1] + 1, torch.long)
             self.prevF_prA_ids = self._append_scalar(self.prevF_prA_ids, self.prevF_prA_ids[-1], torch.long)                           
@@ -229,4 +270,7 @@ class MacdFeature:
         self.macd_line = self._append_scalar(self.macd_line, cur_macd_line, torch.float32)
         self.signal_line = self._append_scalar(self.signal_line, cur_signal_line, torch.float32)
         self.macd_hist = self._append_scalar(self.macd_hist, cur_macd_hist, torch.float32)
+        if self.track_fx:
+            self.fx_count_at_signal = self._append_scalar(self.fx_count_at_signal, 0, torch.long)
+            self._update_fx_state(new_index)
 
