@@ -103,7 +103,7 @@ add legacy settings to it to make it load.
 Deploy the static-cell code and its Jiushu submodule, and place the trusted
 policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service
 user. For production, set `GATE_API_KEY` and `GATE_API_SECRET` in
-`/opt/chan/.env` and restrict access to that file. Use a dedicated,
+`/opt/chan/.env` and restrict access to that file. Use a dedicated
 account in standard Hedge mode (not One-Way or Hedge Split), with no existing
 ETH_USDT positions or open orders on either side.
 Stop any other process trading that contract on the same account.
@@ -129,6 +129,11 @@ sudo systemctl restart chan-live-trader
 sudo journalctl -u chan-live-trader -n 50 --no-pager
 sudo tail -F /opt/chan/chan/logs/runtime.log
 ```
+
+Startup checks the open-order list and both Hedge legs in Gate.io's futures
+positions list. If a private REST request fails, look for `Gate.io label:` in
+the journal for the exchange's error code. A failed lookup does not count as a
+flat account.
 
 For testnet instead, use `--static-cell-demo` with `GATE_DEMO_API_KEY` and
 `GATE_DEMO_API_SECRET`. Finished slots are archived separately by mode:

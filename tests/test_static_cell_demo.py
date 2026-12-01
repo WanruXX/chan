@@ -230,11 +230,11 @@ def test_gate_static_cell_hedge_requests(monkeypatch):
         return []
 
     monkeypatch.setattr(api, "_private_request", request)
-    api.get_static_cell_positions()
+    assert api.get_static_cell_positions() == []
     api.set_static_cell_leverage()
     api.submit_static_cell_order(2, 0, "t-short-exit", reduce_only=True)
     assert requests == [
-        ("GET", "/futures/usdt/dual_comp/positions/ETH_USDT", {}),
+        ("GET", "/futures/usdt/positions", {"params": {"holding": "true", "limit": 100, "offset": 0}}),
         ("POST", "/futures/usdt/dual_comp/positions/ETH_USDT/leverage",
          {"params": {"leverage": "0", "cross_leverage_limit": "50"}}),
         ("POST", "/futures/usdt/orders", {"json_body": {
@@ -242,3 +242,42 @@ def test_gate_static_cell_hedge_requests(monkeypatch):
             "tif": "ioc", "reduce_only": True,
         }}),
     ]
+
+
+def test_static_cell_position_lookup_keeps_both_legs_across_pages(monkeypatch):
+    from chan.config.settings import Config
+    from chan.gateio_api import GateIoFuturesRestApi
+
+    api = GateIoFuturesRestApi(Config(), api_key="unused", api_secret="unused")
+    long = {"contract": "ETH_USDT", "mode": "dual_long", "size": "1"}
+    short = {"contract": "ETH_USDT", "mode": "dual_short", "size": "-1"}
+    pages = {
+        0: [{"contract": f"OTHER{i}_USDT", "size": "1"} for i in range(99)] + [long],
+        100: [short],
+    }
+
+    def request(method, path, *, params):
+        return pages[params["offset"]]
+
+    monkeypatch.setattr(api, "_private_request", request)
+    assert api.get_static_cell_positions() == [long, short]
+
+
+def test_static_cell_position_lookup_surfaces_gate_error_without_treating_it_as_flat(monkeypatch):
+    import requests
+
+    from chan.config.settings import Config
+    from chan.gateio_api import GateIoFuturesRestApi
+
+    api = GateIoFuturesRestApi(Config(), api_key="unused", api_secret="unused")
+    response = requests.Response()
+    response.status_code = 400
+    response.url = "https://api.gateio.ws/api/v4/futures/usdt/positions"
+    response.reason = "Bad Request"
+    response._content = b'{"label":"INVALID_PARAM","message":"diagnostic details"}'
+    monkeypatch.setattr(api.session, "request", lambda *args, **kwargs: response)
+
+    with pytest.raises(requests.HTTPError, match="Gate.io label: INVALID_PARAM") as error:
+        api.get_static_cell_positions()
+    assert error.value.response is response
+    assert "diagnostic details" not in str(error.value)

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
@@ -93,12 +94,23 @@ class GateIoFuturesRestApi:
         )
 
     def get_static_cell_positions(self) -> list[dict]:
-        positions = self._private_request(
-            "GET", f"/futures/{self.cfg.gate_settle}/dual_comp/positions/{self.cfg.gate_contract}",
-        )
-        if not isinstance(positions, list) or not all(isinstance(row, dict) for row in positions):
-            raise ValueError("Expected Gate.io Hedge-mode positions")
-        return positions
+        positions = []
+        limit = 100
+        offset = 0
+        while True:
+            page = self._private_request(
+                "GET", f"/futures/{self.cfg.gate_settle}/positions",
+                params={"holding": "true", "limit": limit, "offset": offset},
+            )
+            if not isinstance(page, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("contract"), str) and row["contract"]
+                for row in page
+            ):
+                raise ValueError("Expected a Gate.io positions list with a contract on each row")
+            positions.extend(row for row in page if row["contract"] == self.cfg.gate_contract)
+            if len(page) < limit:
+                return positions
+            offset += len(page)
 
     def set_static_cell_leverage(self):
         leverage = str(self.cfg.gate_leverage)
@@ -230,7 +242,17 @@ class GateIoFuturesRestApi:
             headers=headers,
             timeout=10,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            try:
+                payload = response.json()
+            except requests.exceptions.JSONDecodeError:
+                payload = None
+            label = payload.get("label") if isinstance(payload, dict) else None
+            if isinstance(label, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", label):
+                raise requests.HTTPError(f"{exc} (Gate.io label: {label})", response=response) from None
+            raise
         if not response.content:
             return None
         return response.json()
