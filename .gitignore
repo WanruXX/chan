@@ -35,6 +35,7 @@ MANIFEST
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
+/chan/logs/demo_finished_orders.jsonl
 
 # Unit test / coverage reports
 htmlcov/
@@ -209,3 +210,5 @@ notebooks/*
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+scripts/executor_sample/klines.json
+scripts/static_cell_replay.py

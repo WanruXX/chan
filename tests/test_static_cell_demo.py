@@ -1,0 +1,161 @@
+import json
+import logging
+from decimal import Decimal
+from types import SimpleNamespace
+
+import torch
+
+from chan.static_cell_demo import DEMO_HOST, StaticCellDemo, _load_history
+
+
+def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path, caplog):
+    class Policy:
+        def policy_update_t1(self, plan, close, filled):
+            assert close[filled].tolist() == [99]
+            return {"post_exit": filled, "exit_price": close + 2}
+
+    class Gate:
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1,
+                              gate_account_balance_field="total", gate_max_open_positions=7)
+
+        def __init__(self):
+            self.orders = {}
+            self.submitted = []
+            self.balance_checks = 0
+
+        def _get_contract_spec(self):
+            return dict(order_price_round="0.5", order_size_min="1",
+                        order_size_max="100", quanto_multiplier="1")
+
+        def get_futures_account(self):
+            self.balance_checks += 1
+            return dict(total="980", available="980")
+
+        def submit_static_cell_order(self, size, price, text, *, reduce_only):
+            self.submitted.append((size, price, reduce_only))
+            order_id = len(self.submitted)
+            order = dict(id=order_id, status="open", left=abs(size), size=size)
+            if price == 0:
+                # First IOC fills one contract. The next one closes the rest.
+                order.update(status="finished", left=abs(size) - 1, fill_price="95", finish_time=241)
+            self.orders[order_id] = order
+            return order.copy()
+
+        def get_futures_order(self, order_id):
+            return self.orders[order_id].copy()
+
+        def get_contract_order_trades(self, order_id):
+            assert order_id == 1
+            return [dict(id="trade-1", size=3, create_time_ms="121300", create_time=121, price="98")]
+
+        def cancel_futures_order(self, order_id):
+            order = self.orders[order_id]
+            order["status"] = "finished"
+            if order_id == 2:
+                order["left"] -= 1  # Maker fills one contract while cancellation is pending.
+                order.update(fill_price="101", finish_time=240)
+            return order.copy()
+
+    gate = Gate()
+    archive = tmp_path / "demo_finished_orders.jsonl"
+    caplog.set_level(logging.INFO)
+    executor = StaticCellDemo(gate, Policy(), logging.getLogger(__name__), archive)
+    executor.enter(60, {
+        "is_long": torch.tensor([True]),
+        "active": torch.tensor([[True, False, False, False]]),
+        "entry_price": torch.tensor([[98., 0, 0, 0]]),
+        "margin": torch.tensor([[0.5, 0, 0, 0]]),
+    })
+    assert gate.submitted == [(5, 98, False)]
+    gate.orders[1]["left"] = 2
+    executor.poll()
+    assert len(gate.submitted) == 1
+    executor.on_bar(120, 99, crossed=True)
+    assert gate.orders[1]["status"] == "finished"
+    assert gate.submitted[-1] == (-3, 101, True)
+    executor.on_bar(180, 95, crossed=True)
+    assert gate.orders[2]["status"] == "finished"
+    assert gate.submitted[-1] == (-2, 0, True)
+    executor.poll()
+    assert gate.submitted[-1] == (-1, 0, True)
+    assert not executor.signals
+    executor.poll()
+    record, = map(json.loads, archive.read_text().splitlines())
+    assert record["entry"]["id"] == 1
+    assert record["entry_trades"][0]["price"] == "98"
+    assert [item["reason"] for item in record["exits"]] == ["take_profit", "t3", "t3"]
+    assert record["account_balance"] == "980"
+    assert gate.balance_checks == 2
+    for event in ("entry_posted", "entry_filled", "entry_cancelled", "take_profit_posted",
+                  "exit_filled reason=take_profit", "exit_filled reason=t3", "position_closed"):
+        assert event in caplog.text
+    assert "price=101 gross_price_return=0.0306" in caplog.text
+
+
+def test_demo_bootstrap_pages_completed_candles():
+    class Gate:
+        def __init__(self):
+            self.requests = []
+
+        def get_kline_data(self, *, start, end):
+            self.requests.append((start, end))
+            return [{"t": t} for t in range(start, end + 2, 60)]
+
+    gate = Gate()
+    candles = _load_history(gate, 60, 60 + 4320 * 60)
+    assert len(gate.requests) == 5
+    assert [bar["t"] for bar in candles] == list(range(60, 60 + 4320 * 60, 60))
+
+
+def test_demo_caps_combined_margin_not_slot_count():
+    class Gate:
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1,
+                              gate_account_balance_field="total", gate_max_open_positions=7)
+
+        def __init__(self):
+            self.orders = []
+
+        def _get_contract_spec(self):
+            return dict(order_price_round="0.5", order_size_min="1",
+                        order_size_max="100", quanto_multiplier="1")
+
+        def get_futures_account(self):
+            return dict(total="1000", available="1000")
+
+        def submit_static_cell_order(self, size, price, text, *, reduce_only):
+            order = dict(id=len(self.orders) + 1, status="open", left=abs(size), size=size)
+            self.orders.append(order)
+            return order
+
+        def get_futures_order(self, order_id):
+            return self.orders[order_id - 1]
+
+        def get_contract_order_trades(self, order_id):
+            if order_id == 1:
+                return [dict(id="trade-1", size=4, create_time=121)]
+            return []
+
+    def plan(*margins):
+        return {
+            "is_long": torch.tensor([True]),
+            "active": torch.tensor([[True] * len(margins) + [False] * (4 - len(margins))]),
+            "entry_price": torch.full((1, 4), 10.),
+            "margin": torch.tensor([list(margins) + [0.] * (4 - len(margins))]),
+        }
+
+    gate = Gate()
+    executor = StaticCellDemo(gate, None, logging.getLogger(__name__))
+    executor.enter(60, plan(*([0.0625] * 4)))
+    executor.enter(120, plan(*([0.0625] * 4)))
+    assert [order["size"] for order in gate.orders] == [6] * 8
+    gate.orders[0]["left"] = 2  # Four fills, two contracts still waiting.
+    gate.orders[1]["left"] = 0  # Fills confirmed before trade timestamps arrive.
+    gate.orders[1]["status"] = "finished"
+    executor.poll()
+    executor.enter(180, plan(0.225, 0.015625))
+    assert [order["size"] for order in gate.orders] == [6] * 8 + [22]  # 700 of 1,000
+
+    gate.orders[0]["status"] = "finished"  # Cancels the two waiting contracts only.
+    executor.poll()
+    executor.enter(240, plan(0.03125, 0.0234375))
+    assert [order["size"] for order in gate.orders] == [6] * 8 + [22, 2]

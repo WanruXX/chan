@@ -34,7 +34,7 @@ elif [ ! -d "$APP_DIR/.git" ]; then
     cat <<EOF
 Set REPO_URL to an authenticated Git URL for first-time server installs, for example:
 
-  REPO_URL=git@github.com:WanruXX/chan.git ./deploy/setup_ec2_ubuntu.sh
+  REPO_URL=git@github.com:WanruXX/chan.git ./setup_ec2_ubuntu.sh
 
 Or run this script from a checked-out copy of the repository so it deploys from local files.
 EOF

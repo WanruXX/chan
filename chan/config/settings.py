@@ -31,7 +31,7 @@ class Config:
     max_lookup_len: int = 60 * 24
     stop_loss_rate: float = 0.26
     max_hold_len: int = 60 * 5
-    model_pickle_path: str = os.path.join("chan", "models", "checkpoints", "decision_model.pkl")
+    model_pickle_path: str = os.path.join("chan", "models", "ETH_policy_v1.pkl")
 
     gate_host: str = "https://api.gateio.ws"
     gate_prefix: str = "/api/v4"

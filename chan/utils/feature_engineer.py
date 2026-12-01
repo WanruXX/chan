@@ -164,10 +164,10 @@ class FeatureContainer:
         self.features = torch.cat((self.features, new_rows))
 
     def trim_to_recent(self, retain_count):
-        if len(self.timestamps) <= retain_count:
+        if len(self.closes) <= retain_count:
             return 0
 
-        offset = len(self.timestamps) - retain_count
+        offset = len(self.closes) - retain_count
         self.timestamps = self.timestamps[offset:]
         self.opens = self.opens[offset:]
         self.highs = self.highs[offset:]

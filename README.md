@@ -16,7 +16,84 @@ callers; `FEAT_NUM` is an alias of Jiushu's `LOCAL_FEAT_NUM` (currently 53). The
 tensor width excludes macro counts and model-output features. Computing the new local
 features and integrating the unfinished decision model are separate refactor steps.
 
-## Decision Model
+## Static-cell v1 replay
+
+Run from the checkout with the trusted `chan\models\ETH_policy_v1.pkl` and the
+Jiushu replay sample in `scripts\executor_sample`:
+
+```powershell
+python -m scripts.static_cell_replay
+```
+
+For the incremental check, run
+`python -m scripts.static_cell_replay --minute-by-minute`. It feeds one
+completed candle at a time into the same stateful feature updater as demo mode.
+It treats candle touches as fills at bar end; a new exit quote cannot fill on
+its entry fill bar. The default replay remains the offline batch reference.
+
+The replay loads `artifact["model"]` directly and reconstructs inputs from
+`klines.json`: signals on the original minute axis, local feature pairs,
+four-hour macro features, 24-hour volatility, and 24-hour EX surprise history.
+Only bounded EX outcomes that mature strictly before a signal contribute to
+that signal's surprise context. The fixture pickle provides assertions, not
+inference inputs. The replay compares test-window features, BCRCM ranks,
+forecasts, t0 plans, fill/cancel/exit events, and fee-net returns.
+
+The supplied sample has 2,880 warmup candles and 10,080 test-window candles.
+The training notebook reserves the last 1,440 candles for resolving outcomes
+without opening new signals. Warmup starts from a cold EMA state, so the earliest
+warmup rows aren't claimed to match the trainer and never place orders.
+
+The order lifecycle uses candle touches and long-MACD histogram crossings.
+The fill-bar close determines each slot's maker exit; the first crossing
+cancels unfilled entries, and the second closes remaining positions after
+checking for maker fills. This is an offline batch check, not a live or
+incremental startup test.
+
+### Gate.io demo
+
+With `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET` in `.env`, use a dedicated
+Gate.io testnet account in single-position mode with no existing ETH_USDT orders
+or position:
+
+```powershell
+python main.py --static-cell-demo
+```
+
+This mode uses the fixed testnet host and leaves the default legacy runner
+unchanged. It fetches 4,320 completed minute candles in pages and then
+targets a one-second fill polling interval (REST latency and feature calculation
+can extend it). Exchange trade timestamps determine the fill bar. Partial fills
+are managed by quantity; at t3 the runner cancels remaining maker exits before
+sending reduce-only IOC orders. Opposite-side signals are skipped while other
+slots are active because the account holds a single net position.
+
+The static-cell demo has no fixed order-count limit. For ETH_USDT, it skips
+any new slot that would put the combined entry margin of pending orders and
+filled-but-not-closed contracts above 70% of account equity. Margin is based on
+the rounded entry price, contract quantity, and leverage. Confirmed
+cancellations and exit fills free capacity; resting exit orders do not count
+as additional exposure. Existing slots are not resized.
+
+State is in memory. If the runner stops or a submission is unconfirmed,
+inspect and reconcile the demo account before restarting. It does not take over
+pre-existing orders or positions.
+
+The demo runtime log records confirmed entry submissions, entry fills,
+take-profit quotes, t2 cancellations, exit fills (including t3), and balance
+after a filled slot closes. Exit returns are gross price returns before fees
+and leverage. Missing exchange execution data is logged as unavailable rather
+than using the order's limit price as the fill price.
+`chan/logs/demo_finished_orders.jsonl` archives one record per finished slot,
+including raw entry, entry trades, and terminal exit responses. Unfilled
+cancellations are archived without a post-close balance lookup.
+
+After the three-day warmup, the demo attempts to trim candle and indicator
+history every 10,080 completed minutes (weekly), retaining 4,320 bars. It skips a trim if it would
+discard indicators' required recent anchors. The legacy runner's separate
+1,440-bar refresh setting is unchanged.
+
+## Legacy Decision Model
 
 The executor now evaluates only `t3_t1` transitions. Inject a callable model as the
 second argument to `TradingExecutor`; the provisional input is a single row with

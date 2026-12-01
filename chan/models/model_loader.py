@@ -1,11 +1,16 @@
 import pickle
 from collections.abc import Mapping
+from importlib import import_module
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 from chan.config.settings import Config
 from chan.models.decision_model import get_tp_rate_grid
+
+if TYPE_CHECKING:
+    from jiushu.policy_v1_inference import ProductionStaticCellV1
 
 
 FEATURE_CONFIG_KEYS = (
@@ -13,6 +18,17 @@ FEATURE_CONFIG_KEYS = (
     "stop_loss_rate", "position_fraction", "maker_fee_rate", "taker_fee_rate", "max_hold_len",
     "leverage",
 )
+
+
+def load_static_cell_model(path: str | Path) -> "ProductionStaticCellV1":
+    """Load an already assembled, calibrated policy from a trusted pickle."""
+    with Path(path).expanduser().open("rb") as stream:
+        artifact = pickle.load(stream)
+    model = artifact.get("model") if isinstance(artifact, Mapping) else None
+    policy_type = import_module("policy_v1_inference").ProductionStaticCellV1
+    if model is None or not isinstance(model, policy_type) or model.policy is None:
+        raise TypeError("Static-cell pickle must contain a calibrated policy under 'model'")
+    return cast("ProductionStaticCellV1", model).cpu().eval()
 
 
 class MockedDecisionModel(torch.nn.Module):
@@ -29,7 +45,7 @@ class MockedDecisionModel(torch.nn.Module):
         return 0
 
 
-def load_decision_model(cfg: Config, mocked: bool = True) -> torch.nn.Module:
+def load_decision_model(cfg: Config, mocked: bool = False) -> torch.nn.Module:
     """Load the decision model.
 
     When ``mocked`` is True, skip reading the pickle and return a stub model that

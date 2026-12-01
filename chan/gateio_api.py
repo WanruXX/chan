@@ -45,13 +45,18 @@ class GateIoFuturesRestApi:
             "Content-Type": "application/json",
         }
 
-    def get_kline_data(self, limit=None):
+    def get_kline_data(self, limit=None, *, start=None, end=None):
         url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/candlesticks"
         params = {
             "contract": self.cfg.gate_contract,
             "interval": self.cfg.gate_kline_interval,
-            "limit": limit or self.cfg.gate_kline_limit,
         }
+        if start is None and end is None:
+            params["limit"] = limit or self.cfg.gate_kline_limit
+        elif start is not None and end is not None and limit is None:
+            params.update({"from": start, "to": end})
+        else:
+            raise ValueError("Supply a candle limit or both range endpoints")
         response = self.session.get(url, params=params, headers=self.headers, timeout=10)
         response.raise_for_status()
         klines = response.json()
@@ -67,6 +72,22 @@ class GateIoFuturesRestApi:
 
     def cancel_futures_order(self, order_id):
         return self._private_request("DELETE", f"/futures/{self.cfg.gate_settle}/orders/{order_id}")
+
+    def get_open_contract_orders(self):
+        return self._private_request("GET", f"/futures/{self.cfg.gate_settle}/orders",
+                                     params={"contract": self.cfg.gate_contract, "status": "open"})
+
+    def get_contract_order_trades(self, order_id):
+        return self._private_request("GET", f"/futures/{self.cfg.gate_settle}/my_trades",
+                                     params={"contract": self.cfg.gate_contract, "order": order_id, "limit": 1000})
+
+    def submit_static_cell_order(self, size, price, text, *, reduce_only=False):
+        return self._private_request(
+            "POST", f"/futures/{self.cfg.gate_settle}/orders",
+            json_body={"contract": self.cfg.gate_contract, "size": str(size),
+                       "price": self._format_decimal(price), "text": text,
+                       "tif": "ioc" if price == 0 else "poc", "reduce_only": reduce_only},
+        )
 
     def get_futures_position(self):
         positions = self._private_request(

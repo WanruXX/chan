@@ -1,8 +1,10 @@
 """Terminal entrypoint for the live Chan trading system."""
 
+import argparse
 import os
 import time
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from chan.config.settings import Config
 from chan.gateio_api import GateIoFuturesRestApi
@@ -223,4 +225,14 @@ def _format_percent(value):
 
 
 if __name__ == "__main__":
+	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument("--static-cell-demo", action="store_true", help="Run the static-cell policy on Gate.io testnet")
+	parser.add_argument("--model", default=None, type=Path, help="Trusted static-cell demo pickle")
+	args = parser.parse_args()
+	if args.static_cell_demo:
+		from chan.static_cell_demo import run_demo
+
+		raise SystemExit(run_demo(args.model or Path("chan", "models", "ETH_policy_v1.pkl")))
+	if args.model is not None:
+		parser.error("--model requires --static-cell-demo")
 	raise SystemExit(main())
