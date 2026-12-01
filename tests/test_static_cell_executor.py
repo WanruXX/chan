@@ -20,8 +20,10 @@ def test_static_cell_executor_matches_jiushu_candle_replay():
     _, scored, slots = verify_replay(directory, model_path)
     assert scored > 0 and slots > 0
 
+    from chan.config.settings import Config
     from chan.models.model_loader import load_static_cell_model
-    from chan.static_cell_candles import decode_candles, reconstruct_inputs
+    from chan.static_cell_candles import decode_candles
+    from chan.static_cell_stream import StaticCellStream
 
     with (directory / "executor_sample.pkl").open("rb") as stream:
         fixture = pickle.load(stream)
@@ -31,10 +33,13 @@ def test_static_cell_executor_matches_jiushu_candle_replay():
     candles = json.loads((directory / "klines.json").read_text())[:signal_id + 1 - start]
     market = decode_candles(candles, fixture["timestamp_origin"], start, signal_id + 1)
     model = load_static_cell_model(model_path)
-    result = reconstruct_inputs(market, start, signal_id, model, include_latest=True)
-    assert result is not None
-    features, _, _, ready, _, _ = result
-    assert int(features["curr_ids"][-1]) == signal_id and bool(ready[-1])
+    stream = StaticCellStream(model, Config())
+    signal = None
+    for bar, candle in enumerate(market, start):
+        _, signal = stream.append(bar, candle)
+    assert signal is not None and signal.ready
+    features = signal.features
+    assert int(features["curr_ids"][-1]) == signal_id
     torch.testing.assert_close(features["raw"]["curr_self"][-1],
                                torch.as_tensor(fixture["features"]["raw"]["curr_self"][row]))
     torch.testing.assert_close(features["ex_surprise_context"][-1],

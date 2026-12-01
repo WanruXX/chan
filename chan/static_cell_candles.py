@@ -44,7 +44,7 @@ def decode_candles(candles, timestamp_origin: int, start: int, end: int, *,
     return market.float()
 
 
-def _local_bank(market, top, bot, indicators, cfg, *, include_latest=False):
+def _local_bank(market, top, bot, indicators, cfg):
     with TemporaryDirectory() as directory:
         for name, indicator in indicators.items():
             path = Path(directory, f"{name}.pt")
@@ -52,7 +52,7 @@ def _local_bank(market, top, bot, indicators, cfg, *, include_latest=False):
             setattr(cfg, name, str(path))
         return build_local_features_full(
             market, top, bot, data_config=cfg, device="cpu",
-            max_lookup_len=cfg.max_lookup_len, check_bound=LOCAL_EDGE, include_latest=include_latest,
+            max_lookup_len=cfg.max_lookup_len, check_bound=LOCAL_EDGE,
         ).features
 
 
@@ -70,27 +70,22 @@ def build_indicators(market: torch.Tensor, cfg: DataConfig) -> dict[str, torch.T
 
 @torch.inference_mode()
 def reconstruct_inputs(market: torch.Tensor, native_start: int, score_start: int,
-                       model: ProductionStaticCellV1, *, include_latest: bool = False,
-                       indicators: dict[str, torch.Tensor] | None = None):
-    """Build inputs for the given history; batch fixtures reserve the final day for outcomes."""
-    tail = 0 if include_latest else DAY
-    if len(market) < 2 * DAY + tail:
+                       model: ProductionStaticCellV1):
+    """Build offline reference inputs, reserving the final day for outcomes."""
+    if len(market) < 3 * DAY:
         raise ValueError("Candle reconstruction requires at least two warmup days")
     cfg = DataConfig()
     close = market[:, KCol.CLOSE]
-    if indicators is None:
-        indicators = build_indicators(market, cfg)
+    indicators = build_indicators(market, cfg)
     hist = remove_successive_same_macd(indicators["macd_l"][:, -1].clone())
     top, bot = get_fx_mask(hist, top=True), get_fx_mask(hist, top=False)
     eligible = ((top | bot) & market[:, KCol.VOLUME].ne(0)).nonzero(as_tuple=True)[0]
     cohort = ((top & hist.lt(0)) | (bot & hist.gt(0)))[eligible]
     positions = cohort.nonzero(as_tuple=True)[0]
-    positions = positions[(positions > 0) & (eligible[positions] < len(market) - tail)]
+    positions = positions[(positions > 0) & (eligible[positions] < len(market) - DAY)]
     pairs = torch.stack((eligible[positions - 1] + 1, eligible[positions] + 1), dim=1)
     pairs = pairs[pairs[:, 0] > LOCAL_EDGE]
-    if include_latest and (not len(pairs) or int(pairs[-1, 1]) != len(market) - 1):
-        return None
-    local = _local_bank(market, top, bot, indicators, cfg, include_latest=include_latest)
+    local = _local_bank(market, top, bot, indicators, cfg)
     columns = [feature.value for feature in FEAT_LIST["local"]]
     finite = local[:, columns].isfinite().all(1)[pairs].all(1)
     if bool((~finite & (pairs[:, 1] + native_start >= score_start)).any()):
