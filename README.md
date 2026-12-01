@@ -53,7 +53,7 @@ incremental startup test.
 ### Gate.io demo and production
 
 With `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET` in `.env`, use a dedicated
-Gate.io testnet account in single-position mode with no existing ETH_USDT orders
+Gate.io testnet account in standard Hedge mode with no existing ETH_USDT orders
 or position:
 
 ```powershell
@@ -62,22 +62,24 @@ python main.py --static-cell-demo
 
 For real funds, use `python main.py --static-cell-live` with `GATE_API_KEY`
 and `GATE_API_SECRET`. This uses the fixed production host and requires a
-flat ETH_USDT account in single-position mode. Keep the first run supervised
+flat ETH_USDT account in standard Hedge mode. Keep the first run supervised
 and don't run another trader against the same account and contract. See the
 [EC2 setup](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy) for the
 service override.
 
 Both modes leave the default legacy runner unchanged. They fetch 4,320
 completed minute candles in pages and then
-targets a one-second fill polling interval (REST latency and feature calculation
+target a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. Partial fills
 are managed by quantity; at t3 the runner cancels remaining maker exits before
-sending reduce-only IOC orders. Opposite-side signals are skipped while other
-slots are active because the account holds a single net position.
+sending reduce-only IOC orders for the slot's remaining quantity. Long and
+short slots can coexist; exits reduce only their own leg. One-Way and Hedge
+Split modes are not supported by this runner.
 
 The static-cell runner has no fixed order-count limit. For ETH_USDT, it skips
 any new slot that would put the combined entry margin of pending orders and
-filled-but-not-closed contracts above 70% of account equity. Margin is based on
+filled-but-not-closed contracts above 70% of account equity, summing both sides
+without netting. Margin is based on
 the rounded entry price, contract quantity, and leverage. Confirmed
 cancellations and exit fills free capacity; resting exit orders do not count
 as additional exposure. Existing slots are not resized.

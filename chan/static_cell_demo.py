@@ -276,9 +276,6 @@ class StaticCellExecutor:
 
     def enter(self, timestamp: int, plan: dict[str, torch.Tensor]):
         long = bool(plan["is_long"][0])
-        if any(bool(signal.plan["is_long"][0]) != long for signal in self.signals.values()):
-            self.logger.info("Skipping opposite-side signal on the account's net position")
-            return
         active = plan["active"][0].nonzero(as_tuple=True)[0].tolist()
         if not active:
             return
@@ -287,7 +284,7 @@ class StaticCellExecutor:
         maximum = Decimal(str(spec["order_size_max"]))
         multiplier = Decimal(str(spec["quanto_multiplier"]))
         account = self.api.get_futures_account()
-        _require_single_position_mode(account)
+        _require_hedge_mode(account)
         equity = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
         available = Decimal(str(account["available"]))
         leverage = Decimal(self.api.cfg.gate_leverage)
@@ -330,9 +327,18 @@ def _load_history(api, start: int, end: int) -> list[dict]:
     return [candles[timestamp] for timestamp in sorted(candles)]
 
 
-def _require_single_position_mode(account: dict):
-    if account.get("in_dual_mode") or account.get("position_mode") in {"dual", "dual_plus"}:
-        raise RuntimeError("Static-cell execution requires single-position mode")
+def _require_hedge_mode(account: dict):
+    mode = account.get("position_mode")
+    if mode != "dual" and not (mode is None and account.get("in_dual_mode") is True):
+        raise RuntimeError("Static-cell execution requires standard Hedge mode, not One-Way or Hedge Split")
+
+
+def _require_flat_contract(api: GateIoFuturesRestApi, mode: str):
+    orders = api.get_open_contract_orders()
+    if not isinstance(orders, list):
+        raise ValueError("Expected Gate.io open orders")
+    if orders or any(Decimal(str(position["size"])) != 0 for position in api.get_static_cell_positions()):
+        raise RuntimeError(f"Start with no open {api.cfg.gate_contract} {mode} orders or positions on either side")
 
 
 def run_static_cell(model_path: Path, *, live: bool = False):
@@ -343,9 +349,8 @@ def run_static_cell(model_path: Path, *, live: bool = False):
     logger = setup_runtime_logger(cfg, name=f"chan.static_cell.{mode}")
     api = GateIoFuturesRestApi(cfg, logger=logger)
     model = load_static_cell_model(model_path)
-    _require_single_position_mode(api.get_futures_account())
-    if api.get_open_contract_orders() or api.get_futures_position():
-        raise RuntimeError(f"Start with no open {cfg.gate_contract} {mode} orders or positions")
+    _require_hedge_mode(api.get_futures_account())
+    _require_flat_contract(api, mode)
     runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl", live=live)
     # Keep one extra day for EMA/feature startup before collecting 24-hour donors.
     bootstrap = 3 * DAY
@@ -356,10 +361,9 @@ def run_static_cell(model_path: Path, *, live: bool = False):
     stream = StaticCellStream(model, cfg)
     for i, candle in enumerate(market, start=start_id):
         stream.append(i, candle)
-    _require_single_position_mode(api.get_futures_account())
-    if api.get_open_contract_orders() or api.get_futures_position():
-        raise RuntimeError(f"{cfg.gate_contract} {mode} account is no longer flat after warmup")
-    api._set_leverage()
+    _require_hedge_mode(api.get_futures_account())
+    _require_flat_contract(api, mode)
+    api.set_static_cell_leverage()
     logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(candles))
     try:
         while True:

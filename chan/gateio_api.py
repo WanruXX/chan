@@ -82,11 +82,31 @@ class GateIoFuturesRestApi:
                                      params={"contract": self.cfg.gate_contract, "order": order_id, "limit": 1000})
 
     def submit_static_cell_order(self, size, price, text, *, reduce_only=False):
+        if size == 0:
+            raise ValueError("Static-cell orders must specify a nonzero slot quantity")
+        # In Hedge mode a signed reduce-only order targets the opposite position leg.
         return self._private_request(
             "POST", f"/futures/{self.cfg.gate_settle}/orders",
             json_body={"contract": self.cfg.gate_contract, "size": str(size),
                        "price": self._format_decimal(price), "text": text,
                        "tif": "ioc" if price == 0 else "poc", "reduce_only": reduce_only},
+        )
+
+    def get_static_cell_positions(self) -> list[dict]:
+        positions = self._private_request(
+            "GET", f"/futures/{self.cfg.gate_settle}/dual_comp/positions/{self.cfg.gate_contract}",
+        )
+        if not isinstance(positions, list) or not all(isinstance(row, dict) for row in positions):
+            raise ValueError("Expected Gate.io Hedge-mode positions")
+        return positions
+
+    def set_static_cell_leverage(self):
+        leverage = str(self.cfg.gate_leverage)
+        params = ({"leverage": "0", "cross_leverage_limit": leverage}
+                  if self.cfg.gate_pos_margin_mode == "cross" else {"leverage": leverage})
+        return self._private_request(
+            "POST", f"/futures/{self.cfg.gate_settle}/dual_comp/positions/{self.cfg.gate_contract}/leverage",
+            params=params,
         )
 
     def get_futures_position(self):

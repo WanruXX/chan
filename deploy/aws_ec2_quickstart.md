@@ -104,7 +104,8 @@ Deploy the static-cell code and its Jiushu submodule, and place the trusted
 policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service
 user. For production, set `GATE_API_KEY` and `GATE_API_SECRET` in
 `/opt/chan/.env` and restrict access to that file. Use a dedicated,
-single-position account with no existing ETH_USDT positions or open orders.
+account in standard Hedge mode (not One-Way or Hedge Split), with no existing
+ETH_USDT positions or open orders on either side.
 Stop any other process trading that contract on the same account.
 
 On the server, run `sudo systemctl edit chan-live-trader` and add this drop-in:
