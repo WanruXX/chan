@@ -226,13 +226,16 @@ def _format_percent(value):
 
 if __name__ == "__main__":
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument("--static-cell-demo", action="store_true", help="Run the static-cell policy on Gate.io testnet")
-	parser.add_argument("--model", default=None, type=Path, help="Trusted static-cell demo pickle")
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument("--static-cell-demo", action="store_true", help="Run the static-cell policy on Gate.io testnet")
+	mode.add_argument("--static-cell-live", action="store_true", help="Trade real funds with the Gate.io static-cell policy")
+	parser.add_argument("--model", default=None, type=Path, help="Trusted static-cell policy pickle")
 	args = parser.parse_args()
-	if args.static_cell_demo:
-		from chan.static_cell_demo import run_demo
+	if args.static_cell_demo or args.static_cell_live:
+		from chan.static_cell_demo import run_static_cell
 
-		raise SystemExit(run_demo(args.model or Path("chan", "models", "ETH_policy_v1.pkl")))
+		raise SystemExit(run_static_cell(args.model or Path("chan", "models", "ETH_policy_v1.pkl"),
+		                               live=args.static_cell_live))
 	if args.model is not None:
-		parser.error("--model requires --static-cell-demo")
+		parser.error("--model requires --static-cell-demo or --static-cell-live")
 	raise SystemExit(main())

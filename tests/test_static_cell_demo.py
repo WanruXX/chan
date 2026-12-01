@@ -4,8 +4,40 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import torch
+import pytest
 
-from chan.static_cell_demo import DEMO_HOST, StaticCellDemo, _load_history
+from chan import static_cell_demo
+from chan.static_cell_demo import DEMO_HOST, LIVE_HOST, StaticCellExecutor, _load_history
+
+
+@pytest.mark.parametrize(("live", "host", "key", "secret"), [
+    (False, DEMO_HOST, "GATE_DEMO_API_KEY", "GATE_DEMO_API_SECRET"),
+    (True, LIVE_HOST, "GATE_API_KEY", "GATE_API_SECRET"),
+])
+def test_static_cell_startup_selects_credentials_and_refuses_existing_positions(
+    monkeypatch, tmp_path, live, host, key, secret,
+):
+    class Gate:
+        def __init__(self, cfg, *, logger):
+            assert (cfg.gate_host, cfg.gate_api_key_env, cfg.gate_api_secret_env) == (host, key, secret)
+
+        def get_futures_account(self):
+            return {"in_dual_mode": False}
+
+        def get_open_contract_orders(self):
+            return []
+
+        def get_futures_position(self):
+            return {"size": "1"}
+
+    model_path = tmp_path / "policy.pkl"
+    loaded = []
+    monkeypatch.setattr(static_cell_demo, "GateIoFuturesRestApi", Gate)
+    monkeypatch.setattr(static_cell_demo, "setup_runtime_logger", lambda cfg, name: logging.getLogger(name))
+    monkeypatch.setattr(static_cell_demo, "load_static_cell_model", loaded.append)
+    with pytest.raises(RuntimeError, match="Start with no open ETH_USDT"):
+        static_cell_demo.run_static_cell(model_path, live=live)
+    assert loaded == [model_path]
 
 
 def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path, caplog):
@@ -59,7 +91,7 @@ def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path,
     gate = Gate()
     archive = tmp_path / "demo_finished_orders.jsonl"
     caplog.set_level(logging.INFO)
-    executor = StaticCellDemo(gate, Policy(), logging.getLogger(__name__), archive)
+    executor = StaticCellExecutor(gate, Policy(), logging.getLogger(__name__), archive)
     executor.enter(60, {
         "is_long": torch.tensor([True]),
         "active": torch.tensor([[True, False, False, False]]),
@@ -144,7 +176,7 @@ def test_demo_caps_combined_margin_not_slot_count():
         }
 
     gate = Gate()
-    executor = StaticCellDemo(gate, None, logging.getLogger(__name__))
+    executor = StaticCellExecutor(gate, None, logging.getLogger(__name__))
     executor.enter(60, plan(*([0.0625] * 4)))
     executor.enter(120, plan(*([0.0625] * 4)))
     assert [order["size"] for order in gate.orders] == [6] * 8

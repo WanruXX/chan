@@ -50,7 +50,7 @@ cancels unfilled entries, and the second closes remaining positions after
 checking for maker fills. This is an offline batch check, not a live or
 incremental startup test.
 
-### Gate.io demo
+### Gate.io demo and production
 
 With `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET` in `.env`, use a dedicated
 Gate.io testnet account in single-position mode with no existing ETH_USDT orders
@@ -60,15 +60,22 @@ or position:
 python main.py --static-cell-demo
 ```
 
-This mode uses the fixed testnet host and leaves the default legacy runner
-unchanged. It fetches 4,320 completed minute candles in pages and then
+For real funds, use `python main.py --static-cell-live` with `GATE_API_KEY`
+and `GATE_API_SECRET`. This uses the fixed production host and requires a
+flat ETH_USDT account in single-position mode. Keep the first run supervised
+and don't run another trader against the same account and contract. See the
+[EC2 setup](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy) for the
+service override.
+
+Both modes leave the default legacy runner unchanged. They fetch 4,320
+completed minute candles in pages and then
 targets a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. Partial fills
 are managed by quantity; at t3 the runner cancels remaining maker exits before
 sending reduce-only IOC orders. Opposite-side signals are skipped while other
 slots are active because the account holds a single net position.
 
-The static-cell demo has no fixed order-count limit. For ETH_USDT, it skips
+The static-cell runner has no fixed order-count limit. For ETH_USDT, it skips
 any new slot that would put the combined entry margin of pending orders and
 filled-but-not-closed contracts above 70% of account equity. Margin is based on
 the rounded entry price, contract quantity, and leverage. Confirmed
@@ -79,12 +86,13 @@ State is in memory. If the runner stops or a submission is unconfirmed,
 inspect and reconcile the demo account before restarting. It does not take over
 pre-existing orders or positions.
 
-The demo runtime log records confirmed entry submissions, entry fills,
+The runtime log records confirmed entry submissions, entry fills,
 take-profit quotes, t2 cancellations, exit fills (including t3), and balance
 after a filled slot closes. Exit returns are gross price returns before fees
 and leverage. Missing exchange execution data is logged as unavailable rather
 than using the order's limit price as the fill price.
-`chan/logs/demo_finished_orders.jsonl` archives one record per finished slot,
+`chan/logs/live_finished_orders.jsonl` and `chan/logs/demo_finished_orders.jsonl`
+archive one record per finished slot in their respective modes,
 including raw entry, entry trades, and terminal exit responses. Unfilled
 cancellations are archived without a post-close balance lookup.
 

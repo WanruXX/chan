@@ -94,6 +94,45 @@ sudo systemctl status chan-live-trader --no-pager
 sudo journalctl -u chan-live-trader -f
 ```
 
+### Running the static-cell policy
+
+The default unit starts the legacy runner, which requires a pickle containing
+`feature_config`. The static-cell policy pickle uses a different loader; do not
+add legacy settings to it to make it load.
+
+Deploy the static-cell code and its Jiushu submodule, and place the trusted
+policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service
+user. For production, set `GATE_API_KEY` and `GATE_API_SECRET` in
+`/opt/chan/.env` and restrict access to that file. Use a dedicated,
+single-position account with no existing ETH_USDT positions or open orders.
+Stop any other process trading that contract on the same account.
+
+On the server, run `sudo systemctl edit chan-live-trader` and add this drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --static-cell-live
+Restart=no
+```
+
+`--static-cell-live` selects the fixed production host and **trades real
+funds**. Keep the first session supervised: order tracking is in memory, and
+stopping the process does not cancel or close outstanding orders. With
+`Restart=no`, the service won't restart after a crash. Apply the override and
+watch for `Gate.io live ready: 4320 completed one-minute candles`:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart chan-live-trader
+sudo journalctl -u chan-live-trader -n 50 --no-pager
+sudo tail -F /opt/chan/chan/logs/runtime.log
+```
+
+For testnet instead, use `--static-cell-demo` with `GATE_DEMO_API_KEY` and
+`GATE_DEMO_API_SECRET`. Finished slots are archived separately by mode:
+`chan/logs/live_finished_orders.jsonl` and `chan/logs/demo_finished_orders.jsonl`.
+
 ## Do You Need To Keep SSH Open?
 
 No. The app should run as a `systemd` service.

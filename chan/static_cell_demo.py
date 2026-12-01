@@ -1,4 +1,4 @@
-"""Gate.io demo execution for the static-cell policy."""
+"""Gate.io execution for the static-cell policy."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from jiushu.hsvcm_config import KCol
 
 
 DEMO_HOST = "https://api-testnet.gateapi.io"
+LIVE_HOST = "https://api.gateio.ws"
 POLL_SECONDS = 1
 MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.70")
 
@@ -74,10 +75,10 @@ def _filled(order: dict) -> Decimal:
     return abs(Decimal(str(order["size"]))) - abs(Decimal(str(order["left"])))
 
 
-class StaticCellDemo:
-    def __init__(self, api, model, logger, archive_path: Path | None = None):
-        if api.cfg.gate_host != DEMO_HOST:
-            raise ValueError("Static-cell execution is restricted to the Gate.io testnet")
+class StaticCellExecutor:
+    def __init__(self, api, model, logger, archive_path: Path | None = None, *, live: bool = False):
+        if api.cfg.gate_host != (LIVE_HOST if live else DEMO_HOST):
+            raise ValueError("Gate.io host does not match the selected static-cell execution mode")
         self.api = api
         self.model = model
         self.logger = logger
@@ -253,7 +254,7 @@ class StaticCellDemo:
 
     def _submit(self, size: Decimal, price: Decimal, *, reduce_only: bool) -> dict | None:
         text = f"t-csc-{uuid4().hex[:16]}"
-        self.logger.info("Submitting demo order %s size=%s price=%s reduce_only=%s", text, size, price, reduce_only)
+        self.logger.info("Submitting Gate.io order %s size=%s price=%s reduce_only=%s", text, size, price, reduce_only)
         try:
             order = self.api.submit_static_cell_order(size, price, text, reduce_only=reduce_only)
         except HTTPError as exc:
@@ -264,7 +265,7 @@ class StaticCellDemo:
                     return None
             raise
         if not isinstance(order, dict) or not {"id", "status", "size", "left"} <= order.keys():
-            raise RuntimeError(f"Unconfirmed Gate.io submission {text}; inspect the demo account before restarting")
+            raise RuntimeError(f"Unconfirmed Gate.io submission {text}; inspect the account before restarting")
         return order
 
     def _round_price(self, price: float, *, buy: bool) -> Decimal:
@@ -276,7 +277,7 @@ class StaticCellDemo:
     def enter(self, timestamp: int, plan: dict[str, torch.Tensor]):
         long = bool(plan["is_long"][0])
         if any(bool(signal.plan["is_long"][0]) != long for signal in self.signals.values()):
-            self.logger.info("Skipping opposite-side signal on the demo account's net position")
+            self.logger.info("Skipping opposite-side signal on the account's net position")
             return
         active = plan["active"][0].nonzero(as_tuple=True)[0].tolist()
         if not active:
@@ -286,8 +287,7 @@ class StaticCellDemo:
         maximum = Decimal(str(spec["order_size_max"]))
         multiplier = Decimal(str(spec["quanto_multiplier"]))
         account = self.api.get_futures_account()
-        if account.get("in_dual_mode") or account.get("position_mode") in {"dual", "dual_plus"}:
-            raise RuntimeError("Static-cell demo requires single-position mode")
+        _require_single_position_mode(account)
         equity = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
         available = Decimal(str(account["available"]))
         leverage = Decimal(self.api.cfg.gate_leverage)
@@ -302,10 +302,10 @@ class StaticCellDemo:
             size = (equity * fraction / margin_per_contract).to_integral_value(rounding=ROUND_FLOOR)
             margin = size * margin_per_contract
             if not minimum <= size <= maximum or margin > available:
-                self.logger.info("Skipping demo slot %d: order size or account limit", index)
+                self.logger.info("Skipping slot %d: order size or account limit", index)
                 continue
             if active_margin + margin > margin_limit:
-                self.logger.info("Skipping demo slot %d: pending entries and open positions would exceed 70%% margin", index)
+                self.logger.info("Skipping slot %d: pending entries and open positions would exceed 70%% margin", index)
                 continue
             order = self._submit(size if long else -size, price, reduce_only=False)
             if order is None:
@@ -330,17 +330,23 @@ def _load_history(api, start: int, end: int) -> list[dict]:
     return [candles[timestamp] for timestamp in sorted(candles)]
 
 
-def run_demo(model_path: Path):
-    cfg = Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
-                 gate_api_secret_env="GATE_DEMO_API_SECRET")
-    logger = setup_runtime_logger(cfg)
+def _require_single_position_mode(account: dict):
+    if account.get("in_dual_mode") or account.get("position_mode") in {"dual", "dual_plus"}:
+        raise RuntimeError("Static-cell execution requires single-position mode")
+
+
+def run_static_cell(model_path: Path, *, live: bool = False):
+    mode = "live" if live else "demo"
+    cfg = (Config(gate_host=LIVE_HOST) if live else
+           Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
+                  gate_api_secret_env="GATE_DEMO_API_SECRET"))
+    logger = setup_runtime_logger(cfg, name=f"chan.static_cell.{mode}")
     api = GateIoFuturesRestApi(cfg, logger=logger)
     model = load_static_cell_model(model_path)
-    if api.get_futures_account().get("in_dual_mode"):
-        raise RuntimeError("Static-cell demo requires single-position mode")
+    _require_single_position_mode(api.get_futures_account())
     if api.get_open_contract_orders() or api.get_futures_position():
-        raise RuntimeError("Start with no open ETH_USDT demo orders or positions")
-    runner = StaticCellDemo(api, model, logger, Path(cfg.log_dir) / "demo_finished_orders.jsonl")
+        raise RuntimeError(f"Start with no open {cfg.gate_contract} {mode} orders or positions")
+    runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl", live=live)
     # Keep one extra day for EMA/feature startup before collecting 24-hour donors.
     bootstrap = 3 * DAY
     end = int(time.time()) // 60 * 60
@@ -350,8 +356,11 @@ def run_demo(model_path: Path):
     stream = StaticCellStream(model, cfg)
     for i, candle in enumerate(market, start=start_id):
         stream.append(i, candle)
+    _require_single_position_mode(api.get_futures_account())
+    if api.get_open_contract_orders() or api.get_futures_position():
+        raise RuntimeError(f"{cfg.gate_contract} {mode} account is no longer flat after warmup")
     api._set_leverage()
-    logger.info("Gate.io demo ready: %d completed one-minute candles", len(candles))
+    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(candles))
     try:
         while True:
             began = time.monotonic()
@@ -369,18 +378,18 @@ def run_demo(model_path: Path):
                         runner.on_bar(bar["t"], float(bar["c"]), crossed=crossed)
                         if stream.trimmed:
                             runner.trim_closes(bar["t"])
-                            logger.info("Trimmed demo candle history to %s completed bars", len(stream.local.closes))
+                            logger.info("Trimmed %s candle history to %s completed bars", mode, len(stream.local.closes))
                     end = latest
                     if signal is not None and signal.ready and latest == now and int(time.time()) - latest < 60:
                         _enter_latest(runner, model, signal.model_inputs(),
                                       candle[KCol.CLOSE].reshape(1), new[-1]["t"])
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
     except KeyboardInterrupt:
-        logger.info("Gate.io demo runner interrupted")
+        logger.info("Gate.io %s runner interrupted", mode)
         return 130
     finally:
         if runner.signals:
-            logger.warning("Demo runner stopped with tracked orders; check and reconcile the demo account")
+            logger.warning("%s runner stopped with tracked orders; check and reconcile the account", mode)
 
 
 @torch.inference_mode()

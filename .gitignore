@@ -36,6 +36,7 @@ MANIFEST
 pip-log.txt
 pip-delete-this-directory.txt
 /chan/logs/demo_finished_orders.jsonl
+/chan/logs/live_finished_orders.jsonl
 
 # Unit test / coverage reports
 htmlcov/
