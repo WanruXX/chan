@@ -20,8 +20,9 @@ def test_static_cell_startup_selects_credentials_and_refuses_existing_positions(
     monkeypatch, tmp_path, live, host, key, secret, long_size, short_size,
 ):
     class Gate:
-        def __init__(self, cfg, *, logger):
+        def __init__(self, cfg, *, logger, decimal_sizes):
             assert (cfg.gate_host, cfg.gate_api_key_env, cfg.gate_api_secret_env) == (host, key, secret)
+            assert decimal_sizes
             self.cfg = cfg
 
         def get_futures_account(self):
@@ -444,6 +445,64 @@ def test_demo_caps_combined_margin_not_slot_count():
 def test_static_cell_rejects_nonstandard_hedge_modes(mode):
     with pytest.raises(RuntimeError, match="requires standard Hedge mode"):
         static_cell_demo._require_hedge_mode({"position_mode": mode, "in_dual_mode": True})
+
+
+def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
+    from chan.config.settings import Config
+    from chan.gateio_api import GateIoFuturesRestApi
+
+    api = GateIoFuturesRestApi(Config(gate_host=DEMO_HOST, gate_leverage=1), api_key="unused",
+                               api_secret="unused", decimal_sizes=True)
+    spec = dict(order_price_round="0.01", order_size_min="0.1",
+                order_size_max="100", quanto_multiplier="1")
+    orders = []
+
+    def response(data):
+        result = Response()
+        result.status_code = 200
+        result._content = json.dumps(data).encode()
+        return result
+
+    def get(url, *, headers, timeout):
+        assert url.endswith("/contracts/ETH_USDT")
+        assert headers["X-Gate-Size-Decimal"] == "1"
+        return response(spec)
+
+    def request(method, url, *, headers, params, data, timeout):
+        assert headers["X-Gate-Size-Decimal"] == "1"
+        if url.endswith("/accounts"):
+            return response(dict(total="1000", available="1000", position_mode="dual"))
+        if url.endswith("/my_trades"):
+            assert params["order"] == 1
+            return response([
+                dict(id="a", size="46.6", create_time=121, price="10"),
+                dict(id="b", size="0.4", create_time=121, price="10"),
+            ])
+        assert method == "POST" and url.endswith("/orders")
+        order = json.loads(data)
+        orders.append(order)
+        return response(dict(id=len(orders), size=order["size"], left="0", status="finished",
+                             fill_price=order["price"]))
+
+    monkeypatch.setattr(api.session, "get", get)
+    monkeypatch.setattr(api.session, "request", request)
+    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled: {
+        "post_exit": filled, "exit_price": close + 1,
+    })
+    runner = StaticCellExecutor(api, policy, logging.getLogger(__name__))
+    runner.enter(60, {
+        "is_long": torch.tensor([True]),
+        "active": torch.tensor([[True]]),
+        "entry_price": torch.tensor([[10.]]),
+        "margin": torch.tensor([[0.4765625]]),
+    })
+    runner.poll()
+    runner.poll()  # The same entry fills must not be counted twice.
+    runner.on_bar(120, 10, crossed=False)
+    assert [(order["size"], order["reduce_only"]) for order in orders] == [
+        ("47", False), ("-46.6", True), ("-0.4", True),
+    ]
+    assert not runner.signals
 
 
 def test_gate_static_cell_hedge_requests(monkeypatch):

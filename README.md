@@ -71,8 +71,9 @@ service override.
 Both modes run the static-cell policy. They fetch 4,320
 completed minute candles in pages and then
 target a one-second fill polling interval (REST latency and feature calculation
-can extend it). Exchange trade timestamps determine the fill bar. Partial fills
-are managed by quantity; at t3 the runner cancels remaining maker exits before
+can extend it). Exchange trade timestamps determine the fill bar. The runner
+requests full-precision Gate.io contract sizes and tracks fractional fills
+without rounding, even for whole-contract entries. At t3 it cancels remaining maker exits before
 sending reduce-only IOC orders for the slot's remaining quantity. If Gate
 rejects a post-only take-profit because it would fill immediately, the runner
 immediately tries a reduce-only market IOC for that lot. The market fill can

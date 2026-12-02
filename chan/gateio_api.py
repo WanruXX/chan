@@ -33,7 +33,8 @@ def _load_dotenv_if_present(path=None):
 
 
 class GateIoFuturesRestApi:
-    def __init__(self, cfg: Config, logger=None, session=None, api_key=None, api_secret=None):
+    def __init__(self, cfg: Config, logger=None, session=None, api_key=None, api_secret=None, *,
+                 decimal_sizes: bool = False):
         self.cfg = cfg
         self.logger = logger
         self.session = session or requests.Session()
@@ -45,6 +46,7 @@ class GateIoFuturesRestApi:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+        self._size_headers = {"X-Gate-Size-Decimal": "1"} if decimal_sizes else {}
 
     def get_kline_data(self, limit=None, *, start=None, end=None):
         url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/candlesticks"
@@ -88,7 +90,7 @@ class GateIoFuturesRestApi:
         # In Hedge mode a signed reduce-only order targets the opposite position leg.
         return self._private_request(
             "POST", f"/futures/{self.cfg.gate_settle}/orders",
-            json_body={"contract": self.cfg.gate_contract, "size": str(size),
+            json_body={"contract": self.cfg.gate_contract, "size": format(Decimal(str(size)), "f"),
                        "price": self._format_decimal(price), "text": text,
                        "tif": "ioc" if price == 0 else "poc", "reduce_only": reduce_only},
         )
@@ -232,7 +234,7 @@ class GateIoFuturesRestApi:
         query_param = urlencode(params or {})
         body = "" if json_body is None else json.dumps(json_body, separators=(",", ":"))
         request_path = self.cfg.gate_prefix + path
-        headers = dict(self.headers)
+        headers = {**self.headers, **self._size_headers}
         headers.update(self._gen_sign(method, request_path, query_param, body))
         response = self.session.request(
             method,
@@ -290,7 +292,7 @@ class GateIoFuturesRestApi:
         if self._contract_spec is not None:
             return self._contract_spec
         url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/contracts/{self.cfg.gate_contract}"
-        response = self.session.get(url, headers=self.headers, timeout=10)
+        response = self.session.get(url, headers={**self.headers, **self._size_headers}, timeout=10)
         response.raise_for_status()
         spec = response.json()
         if not isinstance(spec, dict):

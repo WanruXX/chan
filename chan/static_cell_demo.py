@@ -152,6 +152,8 @@ class StaticCellExecutor:
             if trade_id in slot.seen:
                 continue
             size = abs(Decimal(str(trade["size"])))
+            if not size:
+                continue
             millisecond = trade.get("create_time_ms")
             timestamp = Decimal(str(trade["create_time"])) if millisecond is None else Decimal(str(millisecond)) / 1000
             bar = int(timestamp // 60) * 60
@@ -162,7 +164,8 @@ class StaticCellExecutor:
             self.logger.info("entry_filled order=%s slot=%s trade=%s exchange_time=%s fill_bar=%s size=%s price=%s",
                              slot.entry["id"], slot.index, trade_id, timestamp, bar, size, trade.get("price"))
         if slot.accounted < confirmed:
-            self.logger.warning("Waiting for trade timestamps for order %s", slot.entry["id"])
+            self.logger.warning("entry_fill_details_incomplete order=%s confirmed_size=%s accounted_size=%s",
+                                slot.entry["id"], confirmed, slot.accounted)
 
     def _manage_exits(self, *, poll: bool = False):
         for timestamp, signal in tuple(self.signals.items()):
@@ -461,7 +464,7 @@ def run_static_cell(model_path: Path, *, live: bool = False):
            Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
                   gate_api_secret_env="GATE_DEMO_API_SECRET"))
     logger = setup_runtime_logger(cfg, name=f"chan.static_cell.{mode}")
-    api = GateIoFuturesRestApi(cfg, logger=logger)
+    api = GateIoFuturesRestApi(cfg, logger=logger, decimal_sizes=True)
     model = load_static_cell_model(model_path)
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
