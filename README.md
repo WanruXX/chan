@@ -112,6 +112,9 @@ take-profit quotes, t2 cancellations, exit fills (including t3), and balance
 after a filled slot closes. Exit returns are gross price returns before fees
 and leverage. Missing exchange execution data is logged as unavailable rather
 than using the order's limit price as the fill price.
+Repeated polling warnings and errors are logged at most once every five
+minutes per order and issue. The first occurrence is logged immediately;
+polling and recovery retries continue at their usual cadence.
 `chan/logs/live_finished_orders.jsonl` and `chan/logs/demo_finished_orders.jsonl`
 archive one record per finished slot in their respective modes,
 including raw entry, entry trades, and terminal exit responses. Unfilled

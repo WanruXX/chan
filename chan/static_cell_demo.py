@@ -26,6 +26,7 @@ from jiushu.hsvcm_config import KCol
 DEMO_HOST = "https://api-testnet.gateapi.io"
 LIVE_HOST = "https://api.gateio.ws"
 POLL_SECONDS = 1
+REPEAT_LOG_SECONDS = 5 * SEC_IN_MIN
 MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.70")
 SLOT_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError, IndexError)
 
@@ -57,6 +58,15 @@ class _Slot:
     archived: bool = False
     forced_exit_reason: str | None = None
     emergency: _Lot | None = None
+    last_issue_log: dict[str, float] = field(default_factory=dict)
+
+    def should_log_issue(self, issue: str) -> bool:
+        now = time.monotonic()
+        last = self.last_issue_log.get(issue)
+        if last is not None and now - last < REPEAT_LOG_SECONDS:
+            return False
+        self.last_issue_log[issue] = now
+        return True
 
     def active_margin(self) -> Decimal:
         if self.emergency is not None:
@@ -163,7 +173,9 @@ class StaticCellExecutor:
             slot.accounted += size
             self.logger.info("entry_filled order=%s slot=%s trade=%s exchange_time=%s fill_bar=%s size=%s price=%s",
                              slot.entry["id"], slot.index, trade_id, timestamp, bar, size, trade.get("price"))
-        if slot.accounted < confirmed:
+        if slot.accounted >= confirmed:
+            slot.last_issue_log.pop("entry_fill_details_incomplete", None)
+        elif slot.should_log_issue("entry_fill_details_incomplete"):
             self.logger.warning("entry_fill_details_incomplete order=%s confirmed_size=%s accounted_size=%s",
                                 slot.entry["id"], confirmed, slot.accounted)
 
@@ -186,10 +198,12 @@ class StaticCellExecutor:
                     try:
                         self._recover_slot(slot, slot.forced_exit_reason)
                     except SLOT_ERRORS:
-                        self.logger.exception("emergency_close_unconfirmed entry=%s slot=%s reason=%s; "
-                                              "will retry reconciliation",
-                                              slot.entry["id"], slot.index, slot.forced_exit_reason)
+                        if slot.should_log_issue("emergency_close_unconfirmed"):
+                            self.logger.exception("emergency_close_unconfirmed entry=%s slot=%s reason=%s; "
+                                                  "will retry reconciliation",
+                                                  slot.entry["id"], slot.index, slot.forced_exit_reason)
                         continue
+                    slot.last_issue_log.pop("emergency_close_unconfirmed", None)
                 lots = slot.lots if slot.emergency is None else [slot.emergency]
                 if (slot.entry["status"] == "finished" and slot.accounted >= _filled(slot.entry)
                         and all(lot.pending_exit is None and (not lot.size or (
@@ -198,7 +212,9 @@ class StaticCellExecutor:
                     try:
                         self._archive_finished(timestamp, slot)
                     except (OSError, KeyError, TypeError, ValueError):
-                        self.logger.exception("position_archive_failed entry=%s slot=%s", slot.entry["id"], slot.index)
+                        if slot.should_log_issue("position_archive_failed"):
+                            self.logger.exception("position_archive_failed entry=%s slot=%s", slot.entry["id"],
+                                                  slot.index)
             if all(slot.archived for slot in signal.slots):
                 del self.signals[timestamp]
 
@@ -258,8 +274,9 @@ class StaticCellExecutor:
             lot.exit_order = None
             lot.reported_size = lot.reported_notional = Decimal(0)
         if lot.size:
-            self.logger.warning("emergency_close_submitting entry=%s slot=%s size=%s reason=%s",
-                                slot.entry["id"], slot.index, lot.size, reason)
+            if slot.should_log_issue("emergency_close_submitting"):
+                self.logger.warning("emergency_close_submitting entry=%s slot=%s size=%s reason=%s",
+                                    slot.entry["id"], slot.index, lot.size, reason)
             lot.exit_order = self._submit_exit(lot, long, Decimal(0))
             self._report_exit(slot, lot)
 

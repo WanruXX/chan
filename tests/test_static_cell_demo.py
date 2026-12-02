@@ -274,6 +274,8 @@ def test_slot_error_closes_only_confirmed_remainder_without_stopping_other_slots
     if failure == "timeout":
         assert not any(price == 0 for _, price, _ in submissions)
         assert "emergency_close_unconfirmed" in caplog.text
+        runner.poll()
+        assert caplog.text.count("emergency_close_unconfirmed entry=1") == 1
         runner.enter(180, plan(False))  # Recovery does not block unrelated entries.
         lookup_ready = True
         runner.poll()
@@ -285,6 +287,39 @@ def test_slot_error_closes_only_confirmed_remainder_without_stopping_other_slots
     assert cancellations == ([1, 3] if failure == "timeout" else [1])
     assert 60 not in runner.signals
     assert "exit_filled reason=emergency" in caplog.text
+
+
+def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monkeypatch, caplog):
+    now = 0.0
+    monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(monotonic=lambda: now))
+    lookups = []
+
+    def trades(order_id):
+        lookups.append(order_id)
+        return []
+
+    api = SimpleNamespace(cfg=SimpleNamespace(gate_host=DEMO_HOST, max_hold_len=300),
+                          get_contract_order_trades=trades)
+    runner = StaticCellExecutor(api, None, logging.getLogger(__name__))
+    runner.signals[60] = static_cell_demo._Signal({}, slots=[
+        static_cell_demo._Slot(
+            order_id, dict(id=order_id, status="finished", size="1", left="0"), Decimal(1), 18_000,
+        )
+        for order_id in (1, 2)
+    ])
+
+    def warned_orders():
+        return [r.args[0] for r in caplog.records if r.msg.startswith("entry_fill_details_incomplete")]
+
+    runner.poll()
+    assert warned_orders() == [1, 2]
+    for now in (1.0, 299.999):
+        runner.poll()
+    assert warned_orders() == [1, 2]
+    assert lookups == [1, 2] * 3
+    now = 300.0
+    runner.poll()
+    assert warned_orders() == [1, 2, 1, 2]
 
 
 def test_max_hold_from_submission_closes_remainder_without_a_cross(monkeypatch, caplog):
