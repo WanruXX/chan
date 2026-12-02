@@ -96,9 +96,8 @@ sudo journalctl -u chan-live-trader -f
 
 ### Running the static-cell policy
 
-The default unit starts the legacy runner, which requires a pickle containing
-`feature_config`. The static-cell policy pickle uses a different loader; do not
-add legacy settings to it to make it load.
+The default unit now runs the static-cell policy in production. Its pickle
+uses the static-cell loader and does not require legacy `feature_config`.
 
 Deploy the static-cell code and its Jiushu submodule, and place the trusted
 policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service
@@ -108,7 +107,9 @@ account in standard Hedge mode (not One-Way or Hedge Split), with no existing
 ETH_USDT positions or open orders on either side.
 Stop any other process trading that contract on the same account.
 
-On the server, run `sudo systemctl edit chan-live-trader` and add this drop-in:
+To select production explicitly and disable automatic restarts, run
+`sudo systemctl edit chan-live-trader` and add this drop-in. If it is already
+installed, keep it unchanged:
 
 ```ini
 [Service]
@@ -121,7 +122,8 @@ Restart=no
 funds**. Keep the first session supervised: order tracking is in memory, and
 stopping the process does not cancel or close outstanding orders. With
 `Restart=no`, the service won't restart after a crash. Apply the override and
-watch for `Gate.io live ready: 4320 completed one-minute candles`:
+watch for `Gate.io live ready: 4320 completed one-minute candles` in the
+runtime log:
 
 ```bash
 sudo systemctl daemon-reload
@@ -134,6 +136,10 @@ Startup checks the open-order list and both Hedge legs in Gate.io's futures
 positions list. If a private REST request fails, look for `Gate.io label:` in
 the journal for the exchange's error code. A failed lookup does not count as a
 flat account.
+
+After a crash, check both ETH_USDT positions and open orders directly in Gate
+before restarting. The runner does not recover its in-memory order tracking or
+manage positions left behind by a previous process.
 
 For testnet instead, use `--static-cell-demo` with `GATE_DEMO_API_KEY` and
 `GATE_DEMO_API_SECRET`. Finished slots are archived separately by mode:

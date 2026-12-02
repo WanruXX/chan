@@ -30,7 +30,7 @@ class Config:
     boll_l_param: Tuple[int, float] = (20, 2)
     max_lookup_len: int = 60 * 24
     stop_loss_rate: float = 0.26
-    max_hold_len: int = 60 * 5
+    max_hold_len: int = 60 * 3  # Minutes from order submission.
     model_pickle_path: str = os.path.join("chan", "models", "ETH_policy_v1.pkl")
 
     gate_host: str = "https://api.gateio.ws"

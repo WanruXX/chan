@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import torch
 from requests import HTTPError, RequestException
+from requests.exceptions import JSONDecodeError
 
 from chan.config.settings import Config
 from chan.gateio_api import GateIoFuturesRestApi
@@ -18,6 +19,7 @@ from chan.models.model_loader import load_static_cell_model
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
 from chan.static_cell_stream import StaticCellStream
 from chan.utils.logging_utils import setup_runtime_logger
+from chan.utils.utilities import SEC_IN_MIN
 from jiushu.hsvcm_config import KCol
 
 
@@ -25,6 +27,7 @@ DEMO_HOST = "https://api-testnet.gateapi.io"
 LIVE_HOST = "https://api.gateio.ws"
 POLL_SECONDS = 1
 MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.70")
+SLOT_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError, IndexError)
 
 
 @dataclass
@@ -37,6 +40,7 @@ class _Lot:
     exit_reason: str = "take_profit"
     reported_size: Decimal = Decimal(0)
     reported_notional: Decimal = Decimal(0)
+    pending_exit: str | None = None
 
 
 @dataclass
@@ -44,14 +48,20 @@ class _Slot:
     index: int
     entry: dict
     margin_per_contract: Decimal
+    hold_deadline: float
     lots: list[_Lot] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
     accounted: Decimal = Decimal(0)
     entry_trades: list[dict] = field(default_factory=list)
     exits: list[dict] = field(default_factory=list)
     archived: bool = False
+    forced_exit_reason: str | None = None
+    emergency: _Lot | None = None
 
     def active_margin(self) -> Decimal:
+        if self.emergency is not None:
+            order = self.emergency.exit_order
+            return (self.emergency.size - (_filled(order) if order else Decimal(0))) * self.margin_per_contract
         pending = abs(Decimal(str(self.entry["left"]))) if self.entry["status"] == "open" else Decimal(0)
         # Reserve confirmed fills even if their trade timestamps have not arrived.
         unaccounted = max(Decimal(0), _filled(self.entry) - self.accounted)
@@ -75,6 +85,16 @@ def _filled(order: dict) -> Decimal:
     return abs(Decimal(str(order["size"]))) - abs(Decimal(str(order["left"])))
 
 
+def _checked_order(order, *, size: Decimal, order_id=None) -> dict:
+    if (not isinstance(order, dict) or order.get("id") is None
+            or (order_id is not None and str(order["id"]) != str(order_id))
+            or order.get("status") not in ("open", "finished")
+            or Decimal(str(order["size"])) != size
+            or not 0 <= _filled(order) <= abs(size)):
+        raise ValueError("Unconfirmed Gate.io order status or quantity")
+    return order
+
+
 class StaticCellExecutor:
     def __init__(self, api, model, logger, archive_path: Path | None = None, *, live: bool = False):
         if api.cfg.gate_host != (LIVE_HOST if live else DEMO_HOST):
@@ -83,20 +103,14 @@ class StaticCellExecutor:
         self.model = model
         self.logger = logger
         self.archive_path = archive_path
+        if api.cfg.max_hold_len <= 0:
+            raise ValueError("max_hold_len must be positive")
+        self.max_hold_seconds = api.cfg.max_hold_len * SEC_IN_MIN
         self.signals: dict[int, _Signal] = {}
         self.closes: dict[int, float] = {}
 
     def poll(self):
-        for signal in self.signals.values():
-            for slot in signal.slots:
-                if slot.entry["status"] == "open":
-                    slot.entry = self.api.get_futures_order(slot.entry["id"])
-                self._collect_fills(slot)
-                for lot in slot.lots:
-                    if lot.exit_order is not None and lot.exit_order["status"] == "open":
-                        lot.exit_order = self.api.get_futures_order(lot.exit_order["id"])
-                    self._report_exit(slot, lot)
-        self._manage_exits()
+        self._manage_exits(poll=True)
 
     def on_bar(self, timestamp: int, close: float, *, crossed: bool):
         self.closes[timestamp] = close
@@ -107,14 +121,6 @@ class StaticCellExecutor:
                     signal.exit_deadline = timestamp
                 if signal.crosses == 1:
                     signal.entry_deadline = timestamp
-                    for slot in signal.slots:
-                        if slot.entry["status"] == "open":
-                            slot.entry = self._cancel(slot.entry)
-                            if Decimal(str(slot.entry["left"])):
-                                self.logger.info("entry_cancelled order=%s slot=%s t2_bar=%s unfilled=%s exchange_time=%s",
-                                                 slot.entry["id"], slot.index, timestamp, slot.entry["left"],
-                                                 slot.entry.get("finish_time"))
-                            self._collect_fills(slot)
         self._manage_exits()
 
     def trim_closes(self, timestamp: int):
@@ -128,9 +134,14 @@ class StaticCellExecutor:
             if exc.response is None or exc.response.status_code != 404:
                 raise
             updated = self.api.get_futures_order(order["id"])
-        if not isinstance(updated, dict) or updated["status"] != "finished":
+        updated = _checked_order(updated, size=Decimal(str(order["size"])), order_id=order["id"])
+        if updated["status"] != "finished":
             raise RuntimeError(f"Gate.io did not confirm cancellation of {order['id']}")
         return updated
+
+    def _refresh(self, order: dict) -> dict:
+        return _checked_order(self.api.get_futures_order(order["id"]), size=Decimal(str(order["size"])),
+                              order_id=order["id"])
 
     def _collect_fills(self, slot: _Slot):
         confirmed = _filled(slot.entry)
@@ -153,25 +164,101 @@ class StaticCellExecutor:
         if slot.accounted < confirmed:
             self.logger.warning("Waiting for trade timestamps for order %s", slot.entry["id"])
 
-    def _manage_exits(self):
+    def _manage_exits(self, *, poll: bool = False):
         for timestamp, signal in tuple(self.signals.items()):
-            long = bool(signal.plan["is_long"][0])
             for slot in signal.slots:
-                for lot in slot.lots:
-                    if not lot.size:
+                if slot.archived:
+                    continue
+                if slot.forced_exit_reason is None and time.monotonic() >= slot.hold_deadline:
+                    slot.forced_exit_reason = "max_hold_len"
+                    self.logger.info("max_hold_expired entry=%s slot=%s hold_seconds=%s",
+                                     slot.entry["id"], slot.index, self.max_hold_seconds)
+                if slot.forced_exit_reason is None:
+                    try:
+                        self._manage_slot(signal, slot, poll=poll)
+                    except SLOT_ERRORS:
+                        slot.forced_exit_reason = "emergency"
+                        self.logger.exception("slot_recovery_started entry=%s slot=%s", slot.entry["id"], slot.index)
+                if slot.forced_exit_reason is not None:
+                    try:
+                        self._recover_slot(slot, slot.forced_exit_reason)
+                    except SLOT_ERRORS:
+                        self.logger.exception("emergency_close_unconfirmed entry=%s slot=%s reason=%s; "
+                                              "will retry reconciliation",
+                                              slot.entry["id"], slot.index, slot.forced_exit_reason)
                         continue
-                    if signal.crosses >= 2 or (
-                        signal.entry_deadline is not None and lot.bar > signal.entry_deadline
-                    ):
-                        self._fallback(slot, lot, long, signal.exit_deadline)
-                    elif not lot.quoted and lot.bar in self.closes:
-                        self._quote(signal, slot, lot, long)
-                if (not slot.archived and slot.entry["status"] == "finished" and slot.accounted >= _filled(slot.entry)
-                        and all(not lot.size or (lot.exit_order is not None and _filled(lot.exit_order) == lot.size)
-                                for lot in slot.lots)):
-                    self._archive_finished(timestamp, slot)
+                lots = slot.lots if slot.emergency is None else [slot.emergency]
+                if (slot.entry["status"] == "finished" and slot.accounted >= _filled(slot.entry)
+                        and all(lot.pending_exit is None and (not lot.size or (
+                            lot.exit_order is not None and _filled(lot.exit_order) == lot.size
+                        )) for lot in lots)):
+                    try:
+                        self._archive_finished(timestamp, slot)
+                    except (OSError, KeyError, TypeError, ValueError):
+                        self.logger.exception("position_archive_failed entry=%s slot=%s", slot.entry["id"], slot.index)
             if all(slot.archived for slot in signal.slots):
                 del self.signals[timestamp]
+
+    def _manage_slot(self, signal: _Signal, slot: _Slot, *, poll: bool):
+        long = Decimal(str(slot.entry["size"])) > 0
+        if slot.entry["status"] == "open" and signal.entry_deadline is not None:
+            slot.entry = self._cancel(slot.entry)
+            if Decimal(str(slot.entry["left"])):
+                self.logger.info("entry_cancelled order=%s slot=%s t2_bar=%s unfilled=%s exchange_time=%s",
+                                 slot.entry["id"], slot.index, signal.entry_deadline, slot.entry["left"],
+                                 slot.entry.get("finish_time"))
+            self._collect_fills(slot)
+        elif poll:
+            if slot.entry["status"] == "open":
+                slot.entry = self._refresh(slot.entry)
+            self._collect_fills(slot)
+        for lot in slot.lots:
+            if poll and lot.exit_order is not None:
+                if lot.exit_order["status"] == "open":
+                    lot.exit_order = self._refresh(lot.exit_order)
+                self._report_exit(slot, lot)
+            if not lot.size:
+                continue
+            if signal.crosses >= 2 or (signal.entry_deadline is not None and lot.bar > signal.entry_deadline):
+                self._fallback(slot, lot, long, signal.exit_deadline)
+            elif not lot.quoted and lot.bar in self.closes:
+                self._quote(signal, slot, lot, long)
+
+    def _reconcile_exit(self, slot: _Slot, lot: _Lot, long: bool):
+        if lot.pending_exit is not None:
+            order = self.api.get_futures_order(lot.pending_exit)
+            lot.exit_order = _checked_order(order, size=-lot.size if long else lot.size)
+            lot.pending_exit = None
+        if lot.exit_order is not None:
+            if lot.exit_order["status"] == "open":
+                lot.exit_order = self._cancel(lot.exit_order)
+            self._report_exit(slot, lot)
+
+    def _recover_slot(self, slot: _Slot, reason: str):
+        long = Decimal(str(slot.entry["size"])) > 0
+        if slot.emergency is None:
+            if slot.entry["status"] == "open":
+                slot.entry = self._cancel(slot.entry)
+            for lot in slot.lots:
+                self._reconcile_exit(slot, lot, long)
+            filled = _filled(slot.entry)
+            remaining = filled - sum(_filled(item["order"]) for item in slot.exits)
+            if remaining < 0:
+                raise ValueError("Confirmed exit fills exceed entry fills")
+            # The order status confirms quantity even when entry trade details are unavailable.
+            slot.accounted = filled
+            slot.emergency = _Lot(0, remaining, {}, exit_reason=reason)
+        lot = slot.emergency
+        self._reconcile_exit(slot, lot, long)
+        if lot.exit_order is not None:
+            lot.size -= _filled(lot.exit_order)
+            lot.exit_order = None
+            lot.reported_size = lot.reported_notional = Decimal(0)
+        if lot.size:
+            self.logger.warning("emergency_close_submitting entry=%s slot=%s size=%s reason=%s",
+                                slot.entry["id"], slot.index, lot.size, reason)
+            lot.exit_order = self._submit_exit(lot, long, Decimal(0))
+            self._report_exit(slot, lot)
 
     @torch.inference_mode()
     def _quote(self, signal: _Signal, slot: _Slot, lot: _Lot, long: bool):
@@ -182,11 +269,16 @@ class StaticCellExecutor:
         update = self.model.policy_update_t1(signal.plan, close, filled)
         if bool(update["post_exit"][0, slot.index]):
             price = self._round_price(float(update["exit_price"][0, slot.index]), buy=not long)
-            lot.exit_order = self._submit(-lot.size if long else lot.size, price, reduce_only=True)
-            if lot.exit_order is not None:
+            lot.exit_order = self._submit_exit(lot, long, price)
+            if lot.exit_order is None:
+                lot.exit_reason = "take_profit_taker"
+                self.logger.info("take_profit_market_fallback entry=%s slot=%s target=%s size=%s",
+                                 slot.entry["id"], slot.index, price, lot.size)
+                lot.exit_order = self._submit_exit(lot, long, Decimal(0))
+            else:
                 self.logger.info("take_profit_posted entry=%s slot=%s exit=%s fill_bar=%s target=%s size=%s",
                                  slot.entry["id"], slot.index, lot.exit_order["id"], lot.bar, price, lot.size)
-                self._report_exit(slot, lot)
+            self._report_exit(slot, lot)
         if lot.exit_order is None:
             self.logger.info("take_profit_not_posted entry=%s slot=%s fill_bar=%s", slot.entry["id"], slot.index, lot.bar)
         lot.quoted = True
@@ -204,7 +296,7 @@ class StaticCellExecutor:
             lot.reported_size = lot.reported_notional = Decimal(0)
         if lot.size:
             lot.exit_reason = "t3" if t3_bar is not None else "late_entry"
-            lot.exit_order = self._submit(-lot.size if long else lot.size, Decimal(0), reduce_only=True)
+            lot.exit_order = self._submit_exit(lot, long, Decimal(0))
             if lot.exit_order is not None:
                 self.logger.info("fallback_posted reason=%s entry=%s slot=%s exit=%s t3_bar=%s size=%s",
                                  lot.exit_reason, slot.entry["id"], slot.index, lot.exit_order["id"], t3_bar, lot.size)
@@ -252,21 +344,42 @@ class StaticCellExecutor:
                 stream.write(json.dumps(record, default=str) + "\n")
         slot.archived = True
 
-    def _submit(self, size: Decimal, price: Decimal, *, reduce_only: bool) -> dict | None:
+    def _submit_exit(self, lot: _Lot, long: bool, price: Decimal) -> dict | None:
         text = f"t-csc-{uuid4().hex[:16]}"
+        lot.pending_exit = text
+        try:
+            order = self._submit(-lot.size if long else lot.size, price, reduce_only=True, text=text)
+        except HTTPError as exc:
+            # A rejected request is safe to replace; an unknown outcome is not.
+            if exc.response is not None and exc.response.status_code == 400:
+                try:
+                    payload = exc.response.json()
+                except JSONDecodeError:
+                    payload = None
+                if isinstance(payload, dict) and payload.get("label"):
+                    lot.pending_exit = None
+            raise
+        lot.pending_exit = None
+        return order
+
+    def _submit(self, size: Decimal, price: Decimal, *, reduce_only: bool, text: str | None = None) -> dict | None:
+        if text is None:
+            text = f"t-csc-{uuid4().hex[:16]}"
         self.logger.info("Submitting Gate.io order %s size=%s price=%s reduce_only=%s", text, size, price, reduce_only)
         try:
             order = self.api.submit_static_cell_order(size, price, text, reduce_only=reduce_only)
         except HTTPError as exc:
             if price and exc.response is not None and exc.response.status_code == 400:
-                payload = exc.response.json()
-                if isinstance(payload, dict) and payload.get("label") == "POC_FILL_IMMEDIATELY":
-                    self.logger.info("Gate.io rejected marketable post-only order %s", text)
+                try:
+                    payload = exc.response.json()
+                except JSONDecodeError:
+                    payload = None
+                label = payload.get("label") if isinstance(payload, dict) else None
+                if label in ("ORDER_POC_IMMEDIATE", "POC_FILL_IMMEDIATELY"):
+                    self.logger.info("Gate.io rejected marketable post-only order %s label=%s", text, label)
                     return None
             raise
-        if not isinstance(order, dict) or not {"id", "status", "size", "left"} <= order.keys():
-            raise RuntimeError(f"Unconfirmed Gate.io submission {text}; inspect the account before restarting")
-        return order
+        return _checked_order(order, size=size)
 
     def _round_price(self, price: float, *, buy: bool) -> Decimal:
         tick = Decimal(str(self.api._get_contract_spec()["order_price_round"]))
@@ -304,10 +417,11 @@ class StaticCellExecutor:
             if active_margin + margin > margin_limit:
                 self.logger.info("Skipping slot %d: pending entries and open positions would exceed 70%% margin", index)
                 continue
+            hold_deadline = time.monotonic() + self.max_hold_seconds
             order = self._submit(size if long else -size, price, reduce_only=False)
             if order is None:
                 continue
-            slot = _Slot(index, order, margin_per_contract)
+            slot = _Slot(index, order, margin_per_contract, hold_deadline)
             signal.slots.append(slot)
             self.logger.info("entry_posted signal=%s slot=%s order=%s price=%s margin=%s size=%s exchange_time=%s",
                              timestamp, index, order["id"], price, margin, size, order.get("create_time"))

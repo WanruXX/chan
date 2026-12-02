@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import torch
 import pytest
+from requests import HTTPError, Response, Timeout
 
 from chan import static_cell_demo
 from chan.static_cell_demo import DEMO_HOST, LIVE_HOST, StaticCellExecutor, _load_history
@@ -51,7 +52,7 @@ def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path,
             return {"post_exit": filled, "exit_price": close + 2 * side}
 
     class Gate:
-        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1,
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=300,
                               gate_account_balance_field="total", gate_max_open_positions=7)
 
         def __init__(self):
@@ -143,6 +144,233 @@ def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path,
     assert f"price={expected_price} gross_price_return={expected_return}" in caplog.text
 
 
+@pytest.mark.parametrize("label,direction,left", [
+    ("ORDER_POC_IMMEDIATE", 1, 0),
+    ("ORDER_POC_IMMEDIATE", -1, 1),
+    ("POC_FILL_IMMEDIATELY", 1, 2),
+])
+def test_rejected_post_only_take_profit_tries_market_exit(caplog, label, direction, left):
+    class Gate:
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=300,
+                              gate_account_balance_field="total")
+
+        def _get_contract_spec(self):
+            return dict(order_price_round="1", order_size_min="1",
+                        order_size_max="100", quanto_multiplier="1")
+
+        def get_futures_account(self):
+            return dict(total="1000", available="1000", position_mode="dual")
+
+        def submit_static_cell_order(self, size, price, text, *, reduce_only):
+            submissions.append((size, price, reduce_only))
+            if price and reduce_only:
+                response = Response()
+                response.status_code = 400
+                response._content = json.dumps({"label": label}).encode()
+                raise HTTPError(response=response)
+            return dict(id=len(submissions), status="finished", left=left if len(submissions) == 3 else 0,
+                        size=size, fill_price="100")
+
+        def get_contract_order_trades(self, order_id):
+            return [dict(id="entry-trade", size=2 * direction, create_time=121, price="100")]
+
+    def update(plan, close, filled):
+        return {"post_exit": filled, "exit_price": close + direction}
+
+    submissions = []
+    caplog.set_level(logging.INFO)
+    runner = StaticCellExecutor(Gate(), SimpleNamespace(policy_update_t1=update), logging.getLogger(__name__))
+    runner.enter(60, {
+        "is_long": torch.tensor([direction > 0]),
+        "active": torch.tensor([[True]]),
+        "entry_price": torch.tensor([[100.]]),
+        "margin": torch.tensor([[0.25]]),
+    })
+    runner.poll()
+    runner.on_bar(120, 100, crossed=True)
+    runner.poll()
+    expected = [(2 * direction, 100, False), (-2 * direction, 100 + direction, True),
+                (-2 * direction, 0, True)]
+    assert submissions == expected
+    assert f"label={label}" in caplog.text
+    assert ("exit_filled reason=take_profit_taker" in caplog.text) == (left < 2)
+    assert bool(runner.signals) == bool(left)
+    runner.on_bar(180, 99, crossed=True)
+    assert submissions == expected + ([(-left * direction, 0, True)] if left else [])
+    assert not runner.signals
+    assert ("exit_filled reason=t3" in caplog.text) == bool(left)
+
+
+@pytest.mark.parametrize("failure", ["rejected", "timeout"])
+def test_slot_error_closes_only_confirmed_remainder_without_stopping_other_slots(caplog, failure):
+    class Gate:
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=300,
+                              gate_account_balance_field="total")
+
+        def _get_contract_spec(self):
+            return dict(order_price_round="1", order_size_min="1",
+                        order_size_max="100", quanto_multiplier="1")
+
+        def get_futures_account(self):
+            return dict(total="1000", available="1000", position_mode="dual")
+
+        def submit_static_cell_order(self, size, price, text, *, reduce_only):
+            submissions.append((size, price, reduce_only))
+            order = dict(id=len(submissions), status="finished", left=0, size=size, fill_price="100")
+            if not reduce_only:
+                orders[order["id"]] = dict(order, status="open", left=1)
+                return orders[order["id"]]
+            if price and size < 0:
+                if failure == "timeout":
+                    orders[text] = dict(order, status="open", left=1)
+                    raise Timeout("quote outcome unknown")
+                response = Response()
+                response.status_code = 400
+                response._content = b'{"label":"INVALID_PARAM"}'
+                raise HTTPError(response=response)
+            if not price and failure == "rejected" and size == -2:
+                order["left"] = 1  # The first emergency IOC fills only one contract.
+            return order
+
+        def get_futures_order(self, order_id):
+            if isinstance(order_id, str) and not lookup_ready:
+                raise Timeout("lookup unavailable")
+            return orders[order_id].copy()
+
+        def cancel_futures_order(self, order_id):
+            cancellations.append(order_id)
+            if order_id == 1:
+                return dict(orders[1], status="finished", left=0)  # Remainder fills during cancellation.
+            order = next(row for row in orders.values() if row["id"] == order_id)
+            return dict(order, status="finished", left=0)
+
+        def get_contract_order_trades(self, order_id):
+            return [dict(id=order_id, size=1, create_time=121, price="100")]
+
+    def plan(long):
+        return {
+            "is_long": torch.tensor([long]),
+            "active": torch.tensor([[True]]),
+            "entry_price": torch.tensor([[100.]]),
+            "margin": torch.tensor([[0.25]]),
+        }
+
+    def update(plan, close, filled):
+        return {"post_exit": filled, "exit_price": close + (1 if plan["is_long"][0] else -1)}
+
+    submissions, orders, cancellations = [], {}, []
+    lookup_ready = False
+    caplog.set_level(logging.INFO)
+    runner = StaticCellExecutor(Gate(), SimpleNamespace(policy_update_t1=update), logging.getLogger(__name__))
+    runner.enter(60, plan(True))
+    runner.enter(61, plan(False))
+    runner.poll()
+    runner.on_bar(120, 100, crossed=False)
+    assert 61 in runner.signals
+    assert (1, 99, True) in submissions  # The healthy short still placed its take-profit.
+    assert 2 not in cancellations
+    assert "slot_recovery_started" in caplog.text
+    if failure == "timeout":
+        assert not any(price == 0 for _, price, _ in submissions)
+        assert "emergency_close_unconfirmed" in caplog.text
+        runner.enter(180, plan(False))  # Recovery does not block unrelated entries.
+        lookup_ready = True
+        runner.poll()
+    if failure == "rejected":
+        assert 60 in runner.signals
+        runner.poll()
+    expected = [(-1, 0, True)] if failure == "timeout" else [(-2, 0, True), (-1, 0, True)]
+    assert [order for order in submissions if order[1] == 0] == expected
+    assert cancellations == ([1, 3] if failure == "timeout" else [1])
+    assert 60 not in runner.signals
+    assert "exit_filled reason=emergency" in caplog.text
+
+
+def test_max_hold_from_submission_closes_remainder_without_a_cross(monkeypatch, caplog):
+    class Gate:
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=5,
+                              gate_account_balance_field="total")
+
+        def _get_contract_spec(self):
+            return dict(order_price_round="1", order_size_min="1",
+                        order_size_max="100", quanto_multiplier="1")
+
+        def get_futures_account(self):
+            return dict(total="1000", available="1000", position_mode="dual")
+
+        def submit_static_cell_order(self, size, price, text, *, reduce_only):
+            orders.append(dict(id=len(orders) + 1, status="open" if price else "finished",
+                               left=abs(size) if price else 0, size=size, price=price,
+                               reduce_only=reduce_only, fill_price="100"))
+            return orders[-1].copy()
+
+        def get_futures_order(self, order_id):
+            return orders[order_id - 1].copy()
+
+        def get_contract_order_trades(self, order_id):
+            return [dict(id="entry-trade", size=2, create_time=121, price="100")]
+
+        def cancel_futures_order(self, order_id):
+            cancelled.append(order_id)
+            return dict(orders[order_id - 1], status="finished", left=1)
+
+    orders, cancelled = [], []
+    now = 100.0
+    monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(monotonic=lambda: now))
+    caplog.set_level(logging.INFO)
+    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled: {
+        "post_exit": filled, "exit_price": close + 1,
+    })
+    runner = StaticCellExecutor(Gate(), policy, logging.getLogger(__name__))
+    runner.enter(60, {
+        "is_long": torch.tensor([True]),
+        "active": torch.tensor([[True]]),
+        "entry_price": torch.tensor([[100.]]),
+        "margin": torch.tensor([[0.375]]),
+    })
+    now = 160.0
+    orders[0]["left"] = 1  # Two of three entry contracts filled.
+    runner.poll()
+    runner.on_bar(120, 100, crossed=False)
+    assert orders[1]["size"] == -2
+    now = 399.999
+    runner.poll()
+    assert len(orders) == 2
+    assert not cancelled
+    now = 400.0
+    runner.poll()
+    assert cancelled == [1, 2]
+    assert (orders[2]["size"], orders[2]["price"], orders[2]["reduce_only"]) == (-1, 0, True)
+    assert "exit_filled reason=max_hold_len" in caplog.text
+    assert not runner.signals
+
+
+@pytest.mark.parametrize(("env", "args", "live"), [
+    (None, [], True),
+    ("demo", [], False),
+    ("demo", ["--static-cell-live"], True),
+    ("live", ["--static-cell-demo"], False),
+])
+def test_main_starts_static_cell_policy(monkeypatch, env, args, live):
+    from pathlib import Path
+
+    import main
+
+    if env is None:
+        monkeypatch.delenv("CHAN_GATE_ENV", raising=False)
+    else:
+        monkeypatch.setenv("CHAN_GATE_ENV", env)
+    calls = []
+
+    def run(model, *, live):
+        calls.append((model, live))
+        return 0
+
+    monkeypatch.setattr(main, "run_static_cell", run)
+    assert main.main(args) == 0
+    assert calls == [(Path("chan", "models", "ETH_policy_v1.pkl"), live)]
+
+
 def test_demo_bootstrap_pages_completed_candles():
     class Gate:
         def __init__(self):
@@ -160,7 +388,7 @@ def test_demo_bootstrap_pages_completed_candles():
 
 def test_demo_caps_combined_margin_not_slot_count():
     class Gate:
-        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1,
+        cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=300,
                               gate_account_balance_field="total", gate_max_open_positions=7)
 
         def __init__(self):

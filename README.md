@@ -60,21 +60,39 @@ or position:
 python main.py --static-cell-demo
 ```
 
-For real funds, use `python main.py --static-cell-live` with `GATE_API_KEY`
+For real funds, use `python main.py` with `CHAN_GATE_ENV=live` (the default)
+or explicitly use `python main.py --static-cell-live`, with `GATE_API_KEY`
 and `GATE_API_SECRET`. This uses the fixed production host and requires a
 flat ETH_USDT account in standard Hedge mode. Keep the first run supervised
 and don't run another trader against the same account and contract. See the
 [EC2 setup](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy) for the
 service override.
 
-Both modes leave the default legacy runner unchanged. They fetch 4,320
+Both modes run the static-cell policy. They fetch 4,320
 completed minute candles in pages and then
 target a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. Partial fills
 are managed by quantity; at t3 the runner cancels remaining maker exits before
-sending reduce-only IOC orders for the slot's remaining quantity. Long and
-short slots can coexist; exits reduce only their own leg. One-Way and Hedge
-Split modes are not supported by this runner.
+sending reduce-only IOC orders for the slot's remaining quantity. If Gate
+rejects a post-only take-profit because it would fill immediately, the runner
+immediately tries a reduce-only market IOC for that lot. The market fill can
+differ from the target price, and any unfilled quantity stays tracked for t3.
+Long and short slots can coexist; exits reduce only their own leg. One-Way and
+Hedge Split modes are not supported by this runner.
+
+`Config.max_hold_len` caps each slot's lifetime from entry order submission
+(300 minutes by default). At expiry, the runner cancels any unfilled entry
+and resting exits, reconciles their fills, and sends a reduce-only market
+IOC for the confirmed remainder. It checks this deadline on polls even
+without a new candle or MACD crossing. The cap requires the runner to be alive.
+
+If managing a tracked slot fails, the runner cancels that slot's remaining
+entry and resting exits, reconciles fills, and attempts a reduce-only market
+exit for its confirmed open quantity. Other slots and new entries continue.
+If an exit submission's outcome is unknown, the runner looks up its client
+order ID before sending another close. Watch for `emergency_close_unconfirmed`
+and check Gate directly if reconciliation keeps failing. This does not cover
+errors outside slot management or recover state after a process restart.
 
 The static-cell runner has no fixed order-count limit. For ETH_USDT, it skips
 any new slot that would put the combined entry margin of pending orders and
@@ -100,10 +118,12 @@ cancellations are archived without a post-close balance lookup.
 
 After the three-day warmup, the demo attempts to trim candle and indicator
 history every 10,080 completed minutes (weekly), retaining 4,320 bars. It skips a trim if it would
-discard indicators' required recent anchors. The legacy runner's separate
+discard indicators' required recent anchors. The legacy executor's separate
 1,440-bar refresh setting is unchanged.
 
 ## Legacy Decision Model
+
+This executor remains available for legacy offline tools, not via `main.py`.
 
 The executor now evaluates only `t3_t1` transitions. Inject a callable model as the
 second argument to `TradingExecutor`; the provisional input is a single row with
@@ -152,7 +172,7 @@ the normal polling schedule and run after the next kline query/update. Failed qu
 cancellations, or closes keep the slot for retry; partially filled market closes
 retain only the remaining quantity. These deadlines require the runner to be active.
 
-The terminal and offline runners load the configured model
+The legacy offline runners load the configured model
 before constructing feature indicators. Legacy probability thresholds, grouped entry rules,
 Legacy passive strategy stops have been removed. Holding-time exits now
 use the exported training horizon.
@@ -250,7 +270,8 @@ $env:CHAN_GATE_ENV="demo"
 python main.py
 ```
 
-The runner prints the initial futures account balance after startup. Press `Ctrl+C` for manual shutdown; it requires two confirmations and reports any open position first.
+The runner logs readiness in `chan/logs/runtime.log`. Press `Ctrl+C` to stop;
+stopping does not cancel open orders or close positions.
 
 ## Tests
 
