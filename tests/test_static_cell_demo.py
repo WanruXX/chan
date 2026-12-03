@@ -289,6 +289,44 @@ def test_slot_error_closes_only_confirmed_remainder_without_stopping_other_slots
     assert "exit_filled reason=emergency" in caplog.text
 
 
+@pytest.mark.parametrize("next_status", ["open", "finished", "missing"])
+def test_entry_order_not_found_retries_before_recovery(caplog, next_status):
+    entry = dict(id=1, status="open", size="10", left="10")
+    lookups, cancellations = [], []
+
+    def lookup(order_id):
+        lookups.append(order_id)
+        if len(lookups) > 1 and next_status != "missing":
+            return dict(entry, status=next_status)
+        response = Response()
+        response.status_code = 404
+        response._content = b'{"label":"ORDER_NOT_FOUND"}'
+        raise HTTPError(response=response)
+
+    def cancel(order_id):
+        cancellations.append(order_id)
+        return dict(entry, status="finished")
+
+    api = SimpleNamespace(cfg=SimpleNamespace(gate_host=DEMO_HOST, max_hold_len=300),
+                          get_futures_order=lookup, cancel_futures_order=cancel)
+    runner = StaticCellExecutor(api, None, logging.getLogger(__name__))
+    runner.signals[60] = static_cell_demo._Signal({}, slots=[
+        static_cell_demo._Slot(0, entry, Decimal(1), float("inf"))
+    ])
+    runner.poll()
+    assert lookups == [1]
+    assert not cancellations
+    assert 60 in runner.signals
+    assert "entry_lookup_not_found order=1" in caplog.text
+    assert "slot_recovery_started" not in caplog.text
+
+    runner.poll()
+    assert lookups == [1, 1]
+    assert cancellations == ([1] if next_status == "missing" else [])
+    assert (60 in runner.signals) == (next_status == "open")
+    assert ("slot_recovery_started" in caplog.text) == (next_status == "missing")
+
+
 def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monkeypatch, caplog):
     now = 0.0
     monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(monotonic=lambda: now))
@@ -322,7 +360,8 @@ def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monk
     assert warned_orders() == [1, 2, 1, 2]
 
 
-def test_max_hold_from_submission_closes_remainder_without_a_cross(monkeypatch, caplog):
+@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3"])
+def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, reason):
     class Gate:
         cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=5,
                               gate_account_balance_field="total")
@@ -373,11 +412,21 @@ def test_max_hold_from_submission_closes_remainder_without_a_cross(monkeypatch, 
     runner.poll()
     assert len(orders) == 2
     assert not cancelled
-    now = 400.0
+    if reason == "shutdown":
+        runner.request_shutdown()
+    elif reason == "max_hold_len":
+        now = 400.0
+    else:
+        runner.scheduled_stop = True
+        runner.poll()
+        assert cancelled == [1]  # The entry remainder is cancelled; the existing TP is untouched.
+        assert len(orders) == 2  # Scheduling itself never sends a market close.
+        runner.on_bar(180, 99, crossed=True)
+        runner.on_bar(240, 98, crossed=True)
     runner.poll()
     assert cancelled == [1, 2]
     assert (orders[2]["size"], orders[2]["price"], orders[2]["reduce_only"]) == (-1, 0, True)
-    assert "exit_filled reason=max_hold_len" in caplog.text
+    assert f"exit_filled reason={reason}" in caplog.text
     assert not runner.signals
 
 

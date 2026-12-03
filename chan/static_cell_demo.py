@@ -16,6 +16,7 @@ from requests.exceptions import JSONDecodeError
 from chan.config.settings import Config
 from chan.gateio_api import GateIoFuturesRestApi
 from chan.models.model_loader import load_static_cell_model
+from chan.shutdown_control import ShutdownControl
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
 from chan.static_cell_stream import StaticCellStream
 from chan.utils.logging_utils import setup_runtime_logger
@@ -59,6 +60,7 @@ class _Slot:
     forced_exit_reason: str | None = None
     emergency: _Lot | None = None
     last_issue_log: dict[str, float] = field(default_factory=dict)
+    entry_lookup_missing: bool = False
 
     def should_log_issue(self, issue: str) -> bool:
         now = time.monotonic()
@@ -95,6 +97,16 @@ def _filled(order: dict) -> Decimal:
     return abs(Decimal(str(order["size"]))) - abs(Decimal(str(order["left"])))
 
 
+def _is_order_not_found(exc: HTTPError) -> bool:
+    if exc.response is None or exc.response.status_code != 404:
+        return False
+    try:
+        payload = exc.response.json()
+    except JSONDecodeError:
+        return False
+    return isinstance(payload, dict) and payload.get("label") == "ORDER_NOT_FOUND"
+
+
 def _checked_order(order, *, size: Decimal, order_id=None) -> dict:
     if (not isinstance(order, dict) or order.get("id") is None
             or (order_id is not None and str(order["id"]) != str(order_id))
@@ -118,9 +130,16 @@ class StaticCellExecutor:
         self.max_hold_seconds = api.cfg.max_hold_len * SEC_IN_MIN
         self.signals: dict[int, _Signal] = {}
         self.closes: dict[int, float] = {}
+        self.scheduled_stop = False
 
     def poll(self):
         self._manage_exits(poll=True)
+
+    def request_shutdown(self):
+        for signal in self.signals.values():
+            for slot in signal.slots:
+                if not slot.archived and slot.forced_exit_reason is None:
+                    slot.forced_exit_reason = "shutdown"
 
     def on_bar(self, timestamp: int, close: float, *, crossed: bool):
         self.closes[timestamp] = close
@@ -227,10 +246,32 @@ class StaticCellExecutor:
                                  slot.entry["id"], slot.index, signal.entry_deadline, slot.entry["left"],
                                  slot.entry.get("finish_time"))
             self._collect_fills(slot)
+        elif poll and self.scheduled_stop and slot.entry["status"] == "open":
+            try:
+                slot.entry = self._cancel(slot.entry)
+            except SLOT_ERRORS:
+                if slot.should_log_issue("scheduled_entry_cancel_unconfirmed"):
+                    self.logger.exception("scheduled_entry_cancel_unconfirmed order=%s; will retry",
+                                          slot.entry["id"])
+            else:
+                self.logger.info("entry_cancelled order=%s slot=%s reason=scheduled_stop unfilled=%s",
+                                 slot.entry["id"], slot.index, slot.entry["left"])
+                self._collect_fills(slot)
         elif poll:
             if slot.entry["status"] == "open":
-                slot.entry = self._refresh(slot.entry)
-            self._collect_fills(slot)
+                try:
+                    slot.entry = self._refresh(slot.entry)
+                except HTTPError as exc:
+                    if slot.entry_lookup_missing or not _is_order_not_found(exc):
+                        raise
+                    slot.entry_lookup_missing = True
+                    if slot.should_log_issue("entry_lookup_not_found"):
+                        self.logger.warning("entry_lookup_not_found order=%s; retrying on next poll",
+                                            slot.entry["id"])
+                else:
+                    slot.entry_lookup_missing = False
+            if not slot.entry_lookup_missing:
+                self._collect_fills(slot)
         for lot in slot.lots:
             if poll and lot.exit_order is not None:
                 if lot.exit_order["status"] == "open":
@@ -475,7 +516,7 @@ def _require_flat_contract(api: GateIoFuturesRestApi, mode: str):
         raise RuntimeError(f"Start with no open {api.cfg.gate_contract} {mode} orders or positions on either side")
 
 
-def run_static_cell(model_path: Path, *, live: bool = False):
+def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Path | None = None):
     mode = "live" if live else "demo"
     cfg = (Config(gate_host=LIVE_HOST) if live else
            Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
@@ -498,11 +539,17 @@ def run_static_cell(model_path: Path, *, live: bool = False):
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
     api.set_static_cell_leverage()
+    control = ShutdownControl(shutdown_socket, logger) if shutdown_socket is not None else None
     logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(candles))
     try:
         while True:
             began = time.monotonic()
             runner.poll()
+            if control is not None and control.step(runner):
+                return 0
+            if control is not None and control.approved:
+                time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
+                continue
             now = int(time.time()) // 60 * 60
             if now > end:
                 new = _load_history(api, end, now)
@@ -518,7 +565,8 @@ def run_static_cell(model_path: Path, *, live: bool = False):
                             runner.trim_closes(bar["t"])
                             logger.info("Trimmed %s candle history to %s completed bars", mode, len(stream.local.closes))
                     end = latest
-                    if signal is not None and signal.ready and latest == now and int(time.time()) - latest < 60:
+                    if (signal is not None and signal.ready and latest == now and int(time.time()) - latest < 60
+                            and (control is None or not control.paused)):
                         _enter_latest(runner, model, signal.model_inputs(),
                                       candle[KCol.CLOSE].reshape(1), new[-1]["t"])
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
@@ -526,6 +574,8 @@ def run_static_cell(model_path: Path, *, live: bool = False):
         logger.info("Gate.io %s runner interrupted", mode)
         return 130
     finally:
+        if control is not None:
+            control.close()
         if runner.signals:
             logger.warning("%s runner stopped with tracked orders; check and reconcile the account", mode)
 

@@ -115,6 +115,10 @@ than using the order's limit price as the fill price.
 Repeated polling warnings and errors are logged at most once every five
 minutes per order and issue. The first occurrence is logged immediately;
 polling and recovery retries continue at their usual cadence.
+The first `ORDER_NOT_FOUND` while polling an acknowledged entry is retried
+on the next poll without cancelling it. If the lookup still fails, the runner
+uses its normal slot recovery and requires confirmation before treating the
+order as finished. Entry deadlines still apply while the lookup is pending.
 `chan/logs/live_finished_orders.jsonl` and `chan/logs/demo_finished_orders.jsonl`
 archive one record per finished slot in their respective modes,
 including raw entry, entry trades, and terminal exit responses. Unfilled

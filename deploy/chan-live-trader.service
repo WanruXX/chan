@@ -2,15 +2,17 @@
 Description=Chan Gate.io live trading runner
 After=network-online.target
 Wants=network-online.target
+RefuseManualStop=yes
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/chan
 EnvironmentFile=/opt/chan/.env
 Environment=CHAN_GATE_ENV=live
-ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py
-Restart=always
-RestartSec=10
+RuntimeDirectory=chan-live-trader
+RuntimeDirectoryMode=0700
+ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --shutdown-socket /run/chan-live-trader/shutdown.sock
+Restart=no
 User=ubuntu
 Group=ubuntu
 

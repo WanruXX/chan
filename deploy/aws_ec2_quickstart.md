@@ -107,30 +107,67 @@ account in standard Hedge mode (not One-Way or Hedge Split), with no existing
 ETH_USDT positions or open orders on either side.
 Stop any other process trading that contract on the same account.
 
-To select production explicitly and disable automatic restarts, run
-`sudo systemctl edit chan-live-trader` and add this drop-in. If it is already
-installed, keep it unchanged:
+On an existing installation, update the drop-in with `sudo systemctl edit
+chan-live-trader`. Older overrides replace `ExecStart`, so make sure it
+includes the shutdown socket:
 
 ```ini
+[Unit]
+RefuseManualStop=yes
+
 [Service]
+RuntimeDirectory=chan-live-trader
+RuntimeDirectoryMode=0700
 ExecStart=
-ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --static-cell-live
+ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --static-cell-live --shutdown-socket /run/chan-live-trader/shutdown.sock
 Restart=no
 ```
 
-`--static-cell-live` selects the fixed production host and **trades real
-funds**. Keep the first session supervised: order tracking is in memory, and
-stopping the process does not cancel or close outstanding orders. With
-`Restart=no`, the service won't restart after a crash. Apply the override and
-watch for `Gate.io live ready: 4320 completed one-minute candles` in the
-runtime log:
+`--static-cell-live` **trades real funds**. For the first upgrade, confirm
+Gate is flat with no open ETH_USDT orders and stop the old service before
+enabling this guard. Then reload and start; don't use `restart`:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl restart chan-live-trader
+sudo systemctl start chan-live-trader
 sudo journalctl -u chan-live-trader -n 50 --no-pager
 sudo tail -F /opt/chan/chan/logs/runtime.log
 ```
+
+For routine shutdown or before deploying updates, run from an SSH terminal:
+
+```bash
+sudo /opt/chan/.venv/bin/python /opt/chan/main.py --shutdown
+```
+
+Chan pauses new entries while you review Gate's open orders and positions.
+Choose:
+
+1. **Market close and stop:** type `Y` at each applicable prompt to cancel
+   outstanding orders and market-close exposure, including fills that race
+   cancellation. The estimated return uses Gate's mark price and average entry
+   before fees; it is not a guaranteed execution price.
+2. **Scheduled stop:** confirm with `Y` to cancel unfilled entry quantities and
+   pause new entries. Filled positions and their exits keep running under the
+   normal strategy. The command returns after scheduling, not after shutdown.
+3. **Cancel:** leave Chan running without applying the shutdown request.
+
+To undo a scheduled stop before Chan exits:
+
+```bash
+sudo /opt/chan/.venv/bin/python /opt/chan/main.py --resume
+```
+
+Resuming enables new entries; it does not recreate cancelled orders or replay
+missed signals. It cannot undo an approved immediate market close. Disconnecting
+before approval or letting the preview expire leaves the service running. If
+the order or position snapshot changes, request a fresh preview.
+
+After approval, wait for Gate flatness confirmation and check that systemd
+reports `inactive` before deploying. If Gate cannot confirm the cleanup,
+Chan continues managing the drain with new entries paused. Manual service
+stop/restart is refused, but crashes, forced signals and host shutdown can
+still interrupt the process. Do not rely on this guard for restart recovery.
 
 Startup checks the open-order list and both Hedge legs in Gate.io's futures
 positions list. If a private REST request fails, look for `Gate.io label:` in
