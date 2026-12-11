@@ -456,6 +456,36 @@ def test_main_starts_static_cell_policy(monkeypatch, env, args, live):
     assert calls == [(Path("chan", "models", "ETH_policy_v1.pkl"), live)]
 
 
+@pytest.mark.parametrize("available,safe,attempted", [
+    (512 * 1024, True, False),
+    (512 * 1024 - 1, False, True),
+    (512 * 1024 - 1, True, True),
+])
+def test_memory_pressure_only_trims_safe_history(available, safe, attempted, caplog):
+    calls = []
+    local = SimpleNamespace(closes=range(5000))
+
+    def trim():
+        calls.append("stream")
+        if safe:
+            local.closes = range(4320)
+        return safe
+
+    stream = SimpleNamespace(local=local, last_id=78, trim_history=trim)
+    runner = SimpleNamespace(trim_closes=calls.append)
+    pressured = static_cell_demo._trim_under_memory_pressure(
+        stream, runner, logging.getLogger(__name__), available,
+    )
+    assert pressured == attempted
+    if attempted and safe:
+        assert calls == ["stream", static_cell_demo.TIMESTAMP_ORIGIN + 78 * 60]
+        assert len(local.closes) == 4320
+    else:
+        assert calls == (["stream"] if attempted else [])
+        assert len(local.closes) == 5000
+    assert ("no safe candle history trim" in caplog.text) == (attempted and not safe)
+
+
 def test_demo_bootstrap_pages_completed_candles():
     class Gate:
         def __init__(self):

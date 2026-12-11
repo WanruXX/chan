@@ -124,8 +124,10 @@ archive one record per finished slot in their respective modes,
 including raw entry, entry trades, and terminal exit responses. Unfilled
 cancellations are archived without a post-close balance lookup.
 
-After the three-day warmup, the demo attempts to trim candle and indicator
-history every 10,080 completed minutes (weekly), retaining 4,320 bars. It skips a trim if it would
+After the three-day warmup, the static-cell runner attempts to trim candle and indicator
+history every 10,080 completed minutes (weekly), retaining 4,320 bars. On
+Linux it also checks available RAM every 30 seconds and attempts an early trim
+below 512 MiB, at most once every five minutes. It skips a trim if it would
 discard indicators' required recent anchors. The legacy executor's separate
 1,440-bar refresh setting is unchanged.
 

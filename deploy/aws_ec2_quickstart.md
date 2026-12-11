@@ -121,7 +121,17 @@ RuntimeDirectoryMode=0700
 ExecStart=
 ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --static-cell-live --shutdown-socket /run/chan-live-trader/shutdown.sock
 Restart=no
+OOMScoreAdjust=-250
 ```
+
+`OOMScoreAdjust=-250` makes Chan less likely to be selected by the kernel's
+OOM killer; it does not reserve memory or prevent an OOM kill. Chan checks
+Linux `MemAvailable` every 30 seconds and, below 512 MiB, attempts a guarded
+history trim at most once every five minutes. It keeps at least 4,320 candles
+and skips the trim if the indicators need older anchors. Trimming only sheds
+history; it cannot free the model's baseline memory or replace RAM headroom.
+After starting the service, verify the setting with
+`cat /proc/$(systemctl show -p MainPID --value chan-live-trader)/oom_score_adj`.
 
 `--static-cell-live` **trades real funds**. For the first upgrade, confirm
 Gate is flat with no open ETH_USDT orders and stop the old service before

@@ -13,6 +13,7 @@ RuntimeDirectory=chan-live-trader
 RuntimeDirectoryMode=0700
 ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --shutdown-socket /run/chan-live-trader/shutdown.sock
 Restart=no
+OOMScoreAdjust=-250
 User=ubuntu
 Group=ubuntu
 

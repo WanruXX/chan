@@ -64,7 +64,7 @@ class StaticCellStream:
         if self._next_trim_id is None:
             self._next_trim_id = native_id + HISTORY_RETAIN_BARS + HISTORY_TRIM_INTERVAL
         elif native_id >= self._next_trim_id:
-            self.trimmed = self._trim_history()
+            self.trimmed = self.trim_history()
             self._next_trim_id = native_id + HISTORY_TRIM_INTERVAL
         self.last_id = native_id
         local = self.local
@@ -111,7 +111,8 @@ class StaticCellStream:
             return crossed, None
         return crossed, self._signal(native_id, top, row, previous, close)
 
-    def _trim_history(self) -> bool:
+    @torch.inference_mode()
+    def trim_history(self) -> bool:
         local = self.local
         retain = HISTORY_RETAIN_BARS
         offset = len(local.closes) - retain

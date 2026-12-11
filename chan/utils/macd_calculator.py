@@ -191,21 +191,21 @@ class MacdFeature:
             return 0
 
         offset = self.macd_hist.numel() - retain_count
-        self.highs = self.highs[offset:]
-        self.lows = self.lows[offset:]
-        self.ema_fast = self.ema_fast[offset:]
-        self.ema_slow = self.ema_slow[offset:]
-        self.macd_line = self.macd_line[offset:]
-        self.signal_line = self.signal_line[offset:]
-        self.macd_hist = self.macd_hist[offset:]
-        self.dist2X = self.dist2X[offset:]
-        self.interp_pr = self.interp_pr[offset:]
+        self.highs = self.highs[offset:].clone()
+        self.lows = self.lows[offset:].clone()
+        self.ema_fast = self.ema_fast[offset:].clone()
+        self.ema_slow = self.ema_slow[offset:].clone()
+        self.macd_line = self.macd_line[offset:].clone()
+        self.signal_line = self.signal_line[offset:].clone()
+        self.macd_hist = self.macd_hist[offset:].clone()
+        self.dist2X = self.dist2X[offset:].clone()
+        self.interp_pr = self.interp_pr[offset:].clone()
         if self.track_fx:
             retained = self.fx_ids >= offset
             self.fx_ids = self.fx_ids[retained] - offset
             self.fx_is_top = self.fx_is_top[retained]
             self.fx_interval_extrema = self.fx_interval_extrema[retained]
-            self.fx_count_at_signal = self.fx_count_at_signal[offset:]
+            self.fx_count_at_signal = self.fx_count_at_signal[offset:].clone()
 
         self.prevF_prA_ids = self.prevF_prA_ids[offset:] - offset
         self.prevF_prA_ids = torch.clamp(self.prevF_prA_ids, min=0)

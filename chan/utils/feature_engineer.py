@@ -168,14 +168,15 @@ class FeatureContainer:
             return 0
 
         offset = len(self.closes) - retain_count
-        self.timestamps = self.timestamps[offset:]
-        self.opens = self.opens[offset:]
-        self.highs = self.highs[offset:]
-        self.lows = self.lows[offset:]
-        self.closes = self.closes[offset:]
-        self.volumes = self.volumes[offset:]
+        # A slice alone would keep the discarded tensor storage alive.
+        self.timestamps = self.timestamps[offset:].clone()
+        self.opens = self.opens[offset:].clone()
+        self.highs = self.highs[offset:].clone()
+        self.lows = self.lows[offset:].clone()
+        self.closes = self.closes[offset:].clone()
+        self.volumes = self.volumes[offset:].clone()
         if hasattr(self, "features"):
-            self.features = self.features[offset:]
+            self.features = self.features[offset:].clone()
 
         self.cal_ms.trim_to_recent(retain_count)
         self.cal_ml.trim_to_recent(retain_count)

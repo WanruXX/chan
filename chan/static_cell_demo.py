@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
@@ -27,6 +28,8 @@ from jiushu.hsvcm_config import KCol
 DEMO_HOST = "https://api-testnet.gateapi.io"
 LIVE_HOST = "https://api.gateio.ws"
 POLL_SECONDS = 1
+MEMORY_CHECK_SECONDS = 30
+MEMORY_HEADROOM_KIB = 512 * 1024
 REPEAT_LOG_SECONDS = 5 * SEC_IN_MIN
 MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.70")
 SLOT_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError, IndexError)
@@ -516,6 +519,32 @@ def _require_flat_contract(api: GateIoFuturesRestApi, mode: str):
         raise RuntimeError(f"Start with no open {api.cfg.gate_contract} {mode} orders or positions on either side")
 
 
+def _available_memory_kib() -> int:
+    with Path("/proc/meminfo").open(encoding="ascii") as info:
+        for line in info:
+            if line.startswith("MemAvailable:"):
+                _, value, unit = line.split()
+                if unit == "kB" and int(value) >= 0:
+                    return int(value)
+                break
+    raise ValueError("Missing or invalid MemAvailable in /proc/meminfo")
+
+
+def _trim_under_memory_pressure(stream: StaticCellStream, runner: StaticCellExecutor, logger,
+                                available: int) -> bool:
+    if available >= MEMORY_HEADROOM_KIB:
+        return False
+    before = len(stream.local.closes)
+    if stream.last_id is not None and stream.trim_history():
+        runner.trim_closes(TIMESTAMP_ORIGIN + stream.last_id * SEC_IN_MIN)
+        logger.warning("Low host memory (%.0f MiB available): trimmed candle history from %d to %d bars",
+                       available / 1024, before, len(stream.local.closes))
+    else:
+        logger.warning("Low host memory (%.0f MiB available): no safe candle history trim (%d bars)",
+                       available / 1024, before)
+    return True
+
+
 def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Path | None = None):
     mode = "live" if live else "demo"
     cfg = (Config(gate_host=LIVE_HOST) if live else
@@ -536,17 +565,34 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     stream = StaticCellStream(model, cfg)
     for i, candle in enumerate(market, start=start_id):
         stream.append(i, candle)
+    warmup_bars = len(candles)
+    del candles, market
+    candle = None
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
     api.set_static_cell_leverage()
     control = ShutdownControl(shutdown_socket, logger) if shutdown_socket is not None else None
-    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(candles))
+    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, warmup_bars)
+    next_memory_check = time.monotonic() if sys.platform == "linux" else float("inf")
+    next_pressure_trim = 0.0
+    next_memory_error_log = 0.0
     try:
         while True:
             began = time.monotonic()
             runner.poll()
             if control is not None and control.step(runner):
                 return 0
+            if began >= next_memory_check:
+                next_memory_check = began + MEMORY_CHECK_SECONDS
+                try:
+                    available = _available_memory_kib()
+                except (OSError, ValueError) as exc:
+                    if began >= next_memory_error_log:
+                        logger.warning("Could not check host memory: %s", exc)
+                        next_memory_error_log = began + REPEAT_LOG_SECONDS
+                else:
+                    if began >= next_pressure_trim and _trim_under_memory_pressure(stream, runner, logger, available):
+                        next_pressure_trim = began + REPEAT_LOG_SECONDS
             if control is not None and control.approved:
                 time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
                 continue

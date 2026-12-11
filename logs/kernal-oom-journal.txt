@@ -1,0 +1,169 @@
+Dec 09 06:19:34 ip-172-31-47-155 kernel: NET: Registered PF_ALG protocol family
+Dec 09 06:19:42 ip-172-31-47-155 kernel: 3cpio invoked oom-killer: gfp_mask=0x500cc2(GFP_HIGHUSER|__GFP_ACCOUNT), order=0, oom_score_adj=0
+Dec 09 06:19:43 ip-172-31-47-155 kernel: CPU: 1 UID: 0 PID: 40770 Comm: 3cpio Not tainted 7.0.0-1018-aws #19-Ubuntu PREEMPTLAZY 
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Hardware name: Amazon EC2 t3.micro/, BIOS 1.0 10/16/2017
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Call Trace:
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  <TASK>
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  show_stack+0x49/0x60
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  dump_stack_lvl+0x5f/0x90
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  dump_stack+0x10/0x18
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  dump_header+0x48/0x1d6
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  oom_kill_process.cold+0x8/0xb5
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  out_of_memory+0xff/0x2b0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  __alloc_pages_may_oom+0x10a/0x1d0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  __alloc_pages_slowpath.constprop.0+0x401/0x9d0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  __alloc_frozen_pages_noprof+0x32c/0x340
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  alloc_pages_mpol+0x88/0x1b0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  alloc_pages_noprof+0x59/0xe0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  anon_pipe_write+0x1c2/0x690
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? security_file_permission+0x77/0x170
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? rw_verify_area+0x57/0x180
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  vfs_write+0x3b2/0x480
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ksys_write+0xc6/0xf0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  __x64_sys_write+0x19/0x30
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  x64_sys_call+0x22f/0x2390
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  do_syscall_64+0x105/0x580
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? ksys_read+0x71/0xf0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? arch_exit_to_user_mode_prepare.isra.0+0xd/0xe0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? do_syscall_64+0x140/0x580
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? _raw_spin_unlock_irqrestore+0x11/0x60
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? try_to_wake_up+0x588/0x890
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? default_wake_function+0x1a/0x40
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? autoremove_wake_function+0x16/0x80
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? __wake_up_common+0x71/0xa0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? _raw_spin_unlock_irqrestore+0x11/0x60
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? __wake_up_sync_key+0x4b/0x80
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? anon_pipe_write+0x2bb/0x690
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? security_file_permission+0x77/0x170
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? rw_verify_area+0x57/0x180
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? vfs_write+0x3b2/0x480
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? ksys_write+0xc6/0xf0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? arch_exit_to_user_mode_prepare.isra.0+0xd/0xe0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? do_syscall_64+0x140/0x580
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  ? common_interrupt+0x61/0xe0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+Dec 09 06:19:43 ip-172-31-47-155 kernel: RIP: 0033:0x7e840f2a8356
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Code: 47 ba 04 00 00 00 48 8b 05 a7 ea 16 00 64 89 10 48 c7 c2 ff ff ff ff c9 48 89 d0 c3 0f 1f 84 00 00 00 00 00 48 8b 45 10 0f 05 <48> 89 c2 48 3d 00 f0 ff ff 77 0f c9 48 89 d0 c3 66 2e 0f 1f 84 00
+Dec 09 06:19:43 ip-172-31-47-155 kernel: RSP: 002b:00007fff1c9420f0 EFLAGS: 00000202 ORIG_RAX: 0000000000000001
+Dec 09 06:19:43 ip-172-31-47-155 kernel: RAX: ffffffffffffffda RBX: 00007fff1c942638 RCX: 00007e840f2a8356
+Dec 09 06:19:43 ip-172-31-47-155 kernel: RDX: 0000000000002000 RSI: 000056191cdf4ac0 RDI: 0000000000000005
+Dec 09 06:19:43 ip-172-31-47-155 kernel: RBP: 00007fff1c942100 R08: 0000000000000000 R09: 0000000000000000
+Dec 09 06:19:43 ip-172-31-47-155 kernel: R10: 0000000000000000 R11: 0000000000000202 R12: 0000000000000005
+Dec 09 06:19:43 ip-172-31-47-155 kernel: R13: 7fffffffffffffff R14: 0000000000002000 R15: 000056191cdf4ac0
+Dec 09 06:19:43 ip-172-31-47-155 kernel:  </TASK>
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Mem-Info:
+Dec 09 06:19:43 ip-172-31-47-155 kernel: active_anon:89609 inactive_anon:98874 isolated_anon:0
+                                          active_file:152 inactive_file:622 isolated_file:0
+                                          unevictable:6492 dirty:0 writeback:0
+                                          slab_reclaimable:5590 slab_unreclaimable:13552
+                                          mapped:1910 shmem:698 pagetables:2047
+                                          sec_pagetables:0 bounce:0
+                                          kernel_misc_reclaimable:0
+                                          free:7764 free_pcp:88 free_cma:1340
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 active_anon:358436kB inactive_anon:395496kB active_file:608kB inactive_file:2488kB unevictable:25968kB isolated(anon):0kB isolated(file):0kB mapped:7640kB dirty:0kB writeback:0kB shmem:2792kB shmem_thp:0kB shmem_pmdmapped:0kB anon_thp:0kB kernel_stack:2944kB pagetables:8188kB sec_pagetables:0kB all_unreclaimable? yes Balloon:0kB gpu_active:0kB gpu_reclaim:0kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 DMA free:4332kB boost:0kB min:760kB low:948kB high:1136kB reserved_highatomic:0KB free_highatomic:0KB active_anon:1968kB inactive_anon:5208kB active_file:0kB inactive_file:68kB unevictable:0kB writepending:0kB zspages:0kB present:15996kB managed:15360kB mlocked:0kB bounce:0kB free_pcp:0kB local_pcp:0kB free_cma:0kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: lowmem_reserve[]: 0 893 893 893 893
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 DMA32 free:26724kB boost:0kB min:25776kB low:32220kB high:38664kB reserved_highatomic:0KB free_highatomic:0KB active_anon:356468kB inactive_anon:390288kB active_file:608kB inactive_file:2428kB unevictable:25968kB writepending:0kB zspages:0kB present:983472kB managed:915064kB mlocked:9336kB bounce:0kB free_pcp:352kB local_pcp:116kB free_cma:5360kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: lowmem_reserve[]: 0 0 0 0 0
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 DMA: 33*4kB (UE) 57*8kB (UE) 44*16kB (UME) 21*32kB (UME) 21*64kB (ME) 8*128kB (M) 0*256kB 0*512kB 0*1024kB 0*2048kB 0*4096kB = 4332kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 DMA32: 1229*4kB (UEC) 1345*8kB (UEC) 159*16kB (UEC) 46*32kB (UEC) 11*64kB (UEC) 3*128kB (UEC) 5*256kB (UC) 3*512kB (C) 1*1024kB (U) 1*2048kB (C) 0*4096kB = 26668kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=1048576kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Node 0 hugepages_total=0 hugepages_free=0 hugepages_surp=0 hugepages_size=2048kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 6954 total pagecache pages
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 0 pages in swap cache
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Free swap  = 0kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Total swap = 0kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 249867 pages RAM
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 0 pages HighMem/MovableOnly
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 17261 pages reserved
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 0 pages cma reserved
+Dec 09 06:19:43 ip-172-31-47-155 kernel: 0 pages hwpoisoned
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Memory cgroup min protection 0kB -- low protection 0kB
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Tasks state (memory values in pages):
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  pid  ]   uid  tgid total_vm      rss rss_anon rss_file rss_shmem pgtables_bytes swapents oom_score_adj name
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    707]     0   707      706      493       36      457         0    49152        0             0 acpid
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    709]     0   709      727      472       30      442         0    45056        0             0 chronyd-starter
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    711]     0   711     1872      624       62      562         0    61440        0             0 cron
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    712]   995   712     2230     1050      302      748         0    65536        0          -900 dbus-daemon
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    721]     0   721    20199      713       74      639         0    69632        0             0 irqbalance
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    723]     0   723    11708     4479     3789      690         0   131072        0             0 networkd-dispat
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    730]     0   730   490929     4300     3842      458         0   290816        0          -900 snapd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    734]     0   734     4572      935      352      583         0    81920        0             0 systemd-logind
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    776]     0   776     2070      596       49      547         0    57344        0             0 agetty
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    787]     0   787     2059      567       46      521         0    61440        0             0 agetty
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    817]   988   817     5895     1630     1027      603         0    81920        0             0 chronyd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    820]     0   820    31559     4428     3655      773         0   155648        0             0 unattended-upgr
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [    824]   988   824     2984      510      161      349         0    65536        0             0 chronyd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [   1086]     0  1086   458205     2293     2291        2         0   204800        0             0 amazon-ssm-agen
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20341]     0 20341    69836     2374      550     1824         0    77824        0         -1000 multipathd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20709]     0 20709    14640      907      335      570         2   139264        0          -250 systemd-journal
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20713]   989 20713     5581     1212      645      567         0    86016        0             0 systemd-resolve
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20730]     0 20730     9761     1842     1165      677         0    94208        0         -1000 systemd-udevd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20732]     0 20732     2680      800      294      506         0    73728        0         -1000 sshd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20752]   998 20752     5306     1209      388      821         0    81920        0             0 systemd-network
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  20904]     0 20904   135825     1530      605      925         0   159744        0             0 udisksd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  21055]     0 21055   131371     2353     1508      845         0   352256        0             0 fwupd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  21377]   100 21377    55076      940      240      700         0    81920        0             0 rsyslogd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  24280]  1000 24280   807211    90813    90087      726         0  2277376        0             0 python
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  35977]     0 35977      727      480       39      441         0    49152        0             0 apt.systemd.dai
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  35981]     0 35981      727      483       41      442         0    49152        0             0 apt.systemd.dai
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36009]     0 36009    95538    19020    18095      925         0   532480        0             0 unattended-upgr
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36129]     0 36129    85764     1600      764      836         0   180224        0             0 packagekitd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36164]   983 36164    95461     1578      652      926         0   110592        0             0 polkitd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36178]     0 36178    97773     1257      488      769         0   135168        0             0 ModemManager
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36238]     0 36238    95937    18854    18187      667         0   405504        0             0 unattended-upgr
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36293]     0 36293     3021     1248      750      498         0    65536        0             0 dpkg
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36294]     0 36294      727      469       27      442         0    49152        0             0 sh
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36295]     0 36295      727      187       27      160         0    49152        0             0 sh
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36296]     0 36296      727      470       28      442         0    49152        0             0 dpkg-status
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36617]     0 36617      727      468       27      441         0    45056        0             0 dracut.postinst
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36618]     0 36618      727      481       39      442         0    49152        0             0 update-initramf
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  36627]     0 36627     2351      944      438      506         0    61440        0             0 dracut
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  40770]     0 40770     1142      689      223      466         0    53248        0             0 3cpio
+Dec 09 06:19:43 ip-172-31-47-155 kernel: [  40771]     0 40771   137275    54195    53767      428         0   548864        0             0 zstd
+Dec 09 06:19:43 ip-172-31-47-155 kernel: oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/system.slice/chan-live-trader.service,task=python,pid=24280,uid=1000
+Dec 09 06:19:43 ip-172-31-47-155 kernel: Out of memory: Killed process 24280 (python) total-vm:3228844kB, anon-rss:360348kB, file-rss:2904kB, shmem-rss:0kB, UID:1000 pgtables:2224kB oom_score_adj:0
+Dec 09 06:19:56 ip-172-31-47-155 systemd[1]: systemd 259.9-0ubuntu0.1 running in system mode (+PAM +AUDIT +SELINUX +APPARMOR +IMA +IPE +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +KMOD +LIBCRYPTSETUP +LIBCRYPTSETUP_PLUGINS +LIBFDISK +PCRE2 +PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD +BPF_FRAMEWORK +BTF -XKBCOMMON -UTMP +SYSVINIT +LIBARCHIVE)
+Dec 09 06:19:56 ip-172-31-47-155 systemd[1]: Detected virtualization amazon.
+Dec 09 06:19:56 ip-172-31-47-155 systemd[1]: Detected architecture x86-64.
+Dec 09 06:19:56 ip-172-31-47-155 systemd[1]: bpf-restrict-fs: LSM BPF program attached
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: /usr/lib/systemd/system/xfs_scrub_all.service:26: Support for option CPUAccounting= has been removed and it is ignored
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: /usr/lib/systemd/system/system-xfs_scrub.slice:15: Support for option CPUAccounting= has been removed and it is ignored
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-journald.service - Journal Service...
+Dec 09 06:19:57 ip-172-31-47-155 systemd-journald[20709]: Received SIGTERM from PID 1 (systemd).
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: ssh.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped ssh.service - OpenBSD Secure Shell server.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: ssh.service: Consumed 3.107s CPU time over 6d 9min 24.617s wall clock time, 17.9M memory peak.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: netplan-ovs-cleanup.service - OpenVSwitch configuration for cleanup skipped, unmet condition check ConditionFileIsExecutable=/usr/bin/ovs-vsctl
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: sshd-keygen.service - Generate sshd host keys on first boot skipped, unmet condition check ConditionFirstBoot=yes
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Starting ssh.service - OpenBSD Secure Shell server...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-networkd-persistent-storage.service - Enable Persistent Storage in systemd-networkd...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-networkd-wait-online.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped systemd-networkd-wait-online.service - Wait for Network to be Online.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-networkd-wait-online.service - Wait for Network to be Online...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-resolved.service - Network Name Resolution...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-journald.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped systemd-journald.service - Journal Service.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-journald.service: Consumed 3.313s CPU time over 6d 9min 24.641s wall clock time, 11.7M memory peak.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Starting systemd-journald.service - Journal Service...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping udisks2.service - Disk Manager...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-resolved.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped systemd-resolved.service - Network Name Resolution.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-resolved.service: Consumed 1.078s CPU time over 6d 9min 24.637s wall clock time, 4M memory peak.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Starting systemd-resolved.service - Network Name Resolution...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-networkd-persistent-storage.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped systemd-networkd-persistent-storage.service - Enable Persistent Storage in systemd-networkd.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-networkd.service - Network Management...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: systemd-networkd.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped systemd-networkd.service - Network Management.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: fwupd.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped fwupd.service - Firmware update daemon.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: fwupd.service: Consumed 18.632s CPU time over 6d 9min 13.438s wall clock time, 219.9M memory peak.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Starting modprobe@sd_mod.service - Load Kernel Module sd_mod...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopping systemd-udevd.service - Rule-based Manager for Device Events and Files...
+Dec 09 06:19:57 ip-172-31-47-155 systemd-journald[41065]: Collecting audit messages is disabled.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: udisks2.service: Deactivated successfully.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Stopped udisks2.service - Disk Manager.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: udisks2.service: Consumed 8.532s CPU time over 6d 9min 17.858s wall clock time, 7.7M memory peak.
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Starting udisks2.service - Disk Manager...
+Dec 09 06:19:57 ip-172-31-47-155 systemd[1]: Started systemd-journald.service - Journal Service.

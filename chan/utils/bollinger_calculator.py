@@ -38,5 +38,6 @@ class BollingerFeature:
         if retain_count < 1:
             raise ValueError("retain_count must be positive")
         offset = max(0, self.bands.shape[0] - retain_count)
-        self.bands = self.bands[offset:]
+        if offset:
+            self.bands = self.bands[offset:].clone()
         return offset

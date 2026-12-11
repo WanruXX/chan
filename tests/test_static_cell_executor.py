@@ -47,6 +47,45 @@ def test_static_cell_executor_matches_jiushu_candle_replay():
                                atol=2e-6, rtol=2e-5)
 
 
+def test_early_history_trim_preserves_live_features():
+    from chan.config.settings import Config
+    from chan.models.model_loader import load_static_cell_model
+    from chan.static_cell_candles import TIMESTAMP_ORIGIN, decode_candles
+    from chan.static_cell_stream import HISTORY_RETAIN_BARS, StaticCellStream
+
+    root = Path(__file__).resolve().parents[1]
+    candles_path = root / "scripts" / "executor_sample" / "klines.json"
+    model_path = root / "chan" / "models" / "ETH_policy_v1.pkl"
+    if not candles_path.is_file() or not model_path.is_file():
+        pytest.skip("Requires the trusted ETH policy and candle fixture")
+
+    boundary = HISTORY_RETAIN_BARS + 240
+    candles = json.loads(candles_path.read_text())[:boundary + 120]
+    start = (candles[0]["t"] - TIMESTAMP_ORIGIN) // 60
+    market = decode_candles(candles, TIMESTAMP_ORIGIN, start, start + len(candles))
+    model = load_static_cell_model(model_path)
+    reference = StaticCellStream(model, Config())
+    trimmed = StaticCellStream(model, Config())
+    compared = 0
+    for i, candle in enumerate(market):
+        if i == boundary:
+            assert trimmed.trim_history()
+            closes = trimmed.local.closes
+            assert closes.numel() == HISTORY_RETAIN_BARS
+            assert closes.untyped_storage().nbytes() == closes.numel() * closes.element_size()
+        expected_cross, expected = reference.append(start + i, candle)
+        actual_cross, actual = trimmed.append(start + i, candle)
+        if i >= boundary:
+            assert actual_cross == expected_cross
+            assert (actual is None) == (expected is None)
+            if expected is not None:
+                assert actual.ready == expected.ready
+                torch.testing.assert_close(actual.features, expected.features, equal_nan=True)
+                torch.testing.assert_close(actual.ranks, expected.ranks, equal_nan=True)
+                compared += 1
+    assert compared
+
+
 def test_staggered_entry_fills_and_t3_exit_priority():
     class Policy:
         def policy_update_t1(self, plan, t1_close, filled):
