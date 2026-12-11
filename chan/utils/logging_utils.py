@@ -1,9 +1,28 @@
 """Logging setup for live trading runtime."""
 
 import logging
+import time
+from copy import copy
 from pathlib import Path
 
 from chan.config.settings import Config
+
+
+class _MonthlyRuntimeHandler(logging.FileHandler):
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+        self._month: str | None = None
+        super().__init__(self.path, encoding="utf-8", delay=True)
+
+    def emit(self, record):
+        month = time.strftime("%Y-%m", time.gmtime(record.created))
+        if month != self._month:
+            if self.stream is not None:
+                self.stream.close()
+                self.stream = None
+            self.baseFilename = str(self.path.with_name(f"{self.path.stem}-{month}{self.path.suffix}"))
+            self._month = month
+        super().emit(record)
 
 
 def setup_runtime_logger(cfg: Config | None = None, name="chan.live"):
@@ -22,7 +41,14 @@ def setup_runtime_logger(cfg: Config | None = None, name="chan.live"):
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    _ensure_file_handler(logger, runtime_path, logging.INFO, formatter)
+    if not any(isinstance(handler, _MonthlyRuntimeHandler) and handler.path == runtime_path.resolve()
+               for handler in logger.handlers):
+        runtime_handler = _MonthlyRuntimeHandler(runtime_path)
+        runtime_handler.setLevel(logging.INFO)
+        runtime_formatter = copy(formatter)
+        runtime_formatter.converter = time.gmtime
+        runtime_handler.setFormatter(runtime_formatter)
+        logger.addHandler(runtime_handler)
     _ensure_file_handler(logger, error_path, logging.ERROR, formatter)
 
     return logger

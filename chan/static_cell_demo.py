@@ -20,6 +20,7 @@ from requests.exceptions import JSONDecodeError
 from chan.config.settings import Config
 from chan.config.runtime import save_model
 from chan.gateio_api import GateIoFuturesRestApi
+from chan.heartbeat import Heartbeat
 from chan.live_milestone import LiveMilestone
 from chan.models.model_loader import load_static_cell_model
 from chan.shutdown_control import ShutdownControl
@@ -711,6 +712,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
     api.set_static_cell_leverage()
+    heartbeat_url = os.environ.get("CHAN_HEARTBEAT_URL") if live else None
+    heartbeat = Heartbeat(heartbeat_url, logger) if heartbeat_url else None
     control = ShutdownControl(shutdown_socket, logger) if shutdown_socket is not None else None
     update = _ModelUpdate(runner, logger) if control is not None else None
     logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(stream.local.closes))
@@ -737,6 +740,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                     if began >= next_pressure_trim and _trim_under_memory_pressure(stream, runner, logger, available):
                         next_pressure_trim = began + REPEAT_LOG_SECONDS
             if control is not None and control.approved:
+                if heartbeat is not None:
+                    heartbeat.step(time.monotonic(), ready=False)
                 time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
                 continue
             now = int(time.time()) // 60 * 60
@@ -765,11 +770,15 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                 if replacement is not None:
                     stream = replacement
                     model = runner.model
+            if heartbeat is not None:
+                heartbeat.step(time.monotonic(), ready=int(time.time()) - end < 120)
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
     except KeyboardInterrupt:
         logger.info("Gate.io %s runner interrupted", mode)
         return 130
     finally:
+        if heartbeat is not None:
+            heartbeat.close()
         if control is not None:
             control.close()
         if update is not None:

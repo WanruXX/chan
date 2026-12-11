@@ -74,5 +74,5 @@ Next steps:
 1. Create $APP_DIR/.env with Gate.io credentials.
 2. Start service: sudo systemctl start chan-live-trader
 3. View logs: sudo journalctl -u chan-live-trader -f
-4. Tail runtime log: tail -f $APP_DIR/chan/logs/runtime.log
+4. Tail this month's runtime log: tail -F "$APP_DIR/chan/logs/runtime-\$(date -u +%Y-%m).log"
 EOF

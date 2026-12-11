@@ -123,8 +123,24 @@ ETH_USDT orders, reload and start the service. This **trades real funds**:
 sudo systemctl daemon-reload
 sudo systemctl start chan-live-trader
 sudo journalctl -u chan-live-trader -n 50 --no-pager
-sudo tail -F /opt/chan/chan/logs/runtime.log
+sudo tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 ```
+
+Re-run the `tail` command at the start of a new UTC month to follow the new file.
+
+#### Healthchecks.io heartbeat
+
+Set `CHAN_HEARTBEAT_URL` in the server's `/opt/chan/.env` to your private
+Healthchecks.io ping URL before starting Chan. The live runner pings after
+warmup when it has fresh completed candles, then hourly. Delivery runs off
+the trading loop; failed requests are retried after one minute. Demo and
+offline runs do not ping.
+
+With a **1-hour period** and **15-minute grace**, Healthchecks.io alerts
+about **75 minutes after the last successful ping**, not 15 minutes after
+a crash. For quicker detection, use a shorter period and configure Chan
+to ping at that cadence as well. A deliberate shutdown also stops pings;
+pause the check in Healthchecks.io during planned downtime.
 
 For routine shutdown or before deploying updates, run from an SSH terminal:
 

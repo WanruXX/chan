@@ -230,7 +230,11 @@ Gate.io demo tests use `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET`. Write-sty
 
 ## Deployment Notes
 
-Use environment variables or a secrets manager for credentials on AWS. Runtime logs are written under `chan/logs/`; generated log files are ignored by Git.
+Use environment variables or a secrets manager for credentials on AWS. Chan
+writes `runtime-YYYY-MM.log` under `chan/logs/`, using UTC timestamps. The first
+message of a new UTC month opens a new file without a restart. Older logs
+are kept, and `error.log` and the order archives are unchanged. Generated logs
+are ignored by Git.
 
 For a basic EC2 Ubuntu deployment, SSH into the instance first.
 
@@ -266,7 +270,7 @@ Then create `/opt/chan/.env` on the instance with live Gate.io credentials and s
 ```bash
 sudo systemctl start chan-live-trader
 sudo journalctl -u chan-live-trader -f
-tail -f /opt/chan/chan/logs/runtime.log
+tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 ```
 
 For AWS Console launch, security group, and Windows SSH `.pem` usage notes, see [deploy/aws_ec2_quickstart.md](deploy/aws_ec2_quickstart.md).
