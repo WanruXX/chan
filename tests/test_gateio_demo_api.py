@@ -53,8 +53,7 @@ def test_demo_private_account_and_position_reads(demo_api):
     assert demo_api.cfg.gate_account_balance_field in account
     assert Decimal(str(account[demo_api.cfg.gate_account_balance_field])) >= 0
 
-    position = demo_api.get_futures_position()
-    if position is not None:
+    for position in demo_api.get_static_cell_positions():
         assert isinstance(position, dict)
         assert position.get("contract") == demo_api.cfg.gate_contract
         assert "size" in position
@@ -64,5 +63,5 @@ def test_demo_leverage_write_call_is_explicitly_opted_in(demo_api):
     if os.environ.get("GATE_DEMO_ENABLE_WRITE_CALLS") != "1":
         pytest.skip("Set GATE_DEMO_ENABLE_WRITE_CALLS=1 to test demo write endpoints")
 
-    result = demo_api._set_leverage()
+    result = demo_api.set_static_cell_leverage()
     assert result is None or isinstance(result, dict)

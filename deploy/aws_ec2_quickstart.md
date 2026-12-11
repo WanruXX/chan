@@ -96,8 +96,8 @@ sudo journalctl -u chan-live-trader -f
 
 ### Running the static-cell policy
 
-The default unit now runs the static-cell policy in production. Its pickle
-uses the static-cell loader and does not require legacy `feature_config`.
+The service uses the static-cell loader. Gate execution currently requires
+a compatible V1 bundle; V2 is offline-only.
 
 Deploy the static-cell code and its Jiushu submodule, and place the trusted
 policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service

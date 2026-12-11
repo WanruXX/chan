@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from chan.utils.bollinger_calculator import BollingerFeature
-from hsvcm_indicators import BollingerBandsCalculator
+from data.indicator_preprossing import BollingerBandsCalculator
 
 
 @pytest.mark.parametrize("initial_length", [0, 5, 19, 20, 35])

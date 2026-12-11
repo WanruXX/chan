@@ -6,9 +6,9 @@ import torch
 import chan.utils.feature_engineer as live_features
 from chan.config.settings import Config
 from chan.utils.utilities import FEAT_NUM, Ft, KlineTensorBatch
-import hsvcm_features as training_features
-from hsvcm_tensor_utils import get_fx_mask
-from hsvcm_indicators import BollingerBandsCalculator
+import data.feature_builders as training_features
+from data.indicator_preprossing import BollingerBandsCalculator
+from utils.tensor_utils import get_fx_mask
 
 
 def test_signal_indexing_and_shared_formulas(monkeypatch):

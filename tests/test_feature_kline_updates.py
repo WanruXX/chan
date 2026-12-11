@@ -8,7 +8,7 @@ import chan.utils.feature_engineer as feature_engineer
 from chan.config.settings import Config
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.utilities import StatusCode
-from hsvcm_indicators import BollingerBandsCalculator
+from data.indicator_preprossing import BollingerBandsCalculator
 
 
 def initialized_container(monkeypatch):

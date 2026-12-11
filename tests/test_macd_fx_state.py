@@ -3,7 +3,7 @@ import copy
 import torch
 
 from chan.utils.macd_calculator import MacdFeature
-from hsvcm_tensor_utils import get_fx_mask
+from utils.tensor_utils import get_fx_mask
 
 
 def _assert_fx_state(feature):

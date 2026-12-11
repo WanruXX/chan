@@ -16,13 +16,15 @@ from requests.exceptions import JSONDecodeError
 
 from chan.config.settings import Config
 from chan.gateio_api import GateIoFuturesRestApi
+from chan.live_milestone import LiveMilestone
 from chan.models.model_loader import load_static_cell_model
 from chan.shutdown_control import ShutdownControl
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
 from chan.static_cell_stream import StaticCellStream
 from chan.utils.logging_utils import setup_runtime_logger
 from chan.utils.utilities import SEC_IN_MIN
-from jiushu.hsvcm_config import KCol
+from common.data_config import KCol
+from policy.policy_v2 import ProductionStaticCellV2
 
 
 DEMO_HOST = "https://api-testnet.gateapi.io"
@@ -121,7 +123,8 @@ def _checked_order(order, *, size: Decimal, order_id=None) -> dict:
 
 
 class StaticCellExecutor:
-    def __init__(self, api, model, logger, archive_path: Path | None = None, *, live: bool = False):
+    def __init__(self, api, model, logger, archive_path: Path | None = None, *, live: bool = False,
+                 milestone: LiveMilestone | None = None):
         if api.cfg.gate_host != (LIVE_HOST if live else DEMO_HOST):
             raise ValueError("Gate.io host does not match the selected static-cell execution mode")
         self.api = api
@@ -134,11 +137,25 @@ class StaticCellExecutor:
         self.signals: dict[int, _Signal] = {}
         self.closes: dict[int, float] = {}
         self.scheduled_stop = False
+        self.milestone = milestone
+        self._milestone_check_failed = False
+        self._milestone_error_log = 0.
+        self._shutdown_requested = False
 
     def poll(self):
         self._manage_exits(poll=True)
+        if self.milestone is not None and not (self.scheduled_stop or self._shutdown_requested):
+            try:
+                if self.milestone.shutdown_ready(locally_flat=not self.signals):
+                    self.logger.error("self_shutdown reason=%s", self.milestone.state.shutdown_reason)
+                    return True
+                self.milestone.advance(locally_flat=not self.signals)
+            except (OSError, *SLOT_ERRORS):
+                self._log_milestone_error()
+        return False
 
     def request_shutdown(self):
+        self._shutdown_requested = True
         for signal in self.signals.values():
             for slot in signal.slots:
                 if not slot.archived and slot.forced_exit_reason is None:
@@ -154,6 +171,22 @@ class StaticCellExecutor:
                 if signal.crosses == 1:
                     signal.entry_deadline = timestamp
         self._manage_exits()
+        if self.milestone is not None and not self.milestone.paused:
+            try:
+                account = self.api.get_futures_account()
+                equity = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
+                self.milestone.observe_close(equity)
+            except (OSError, *SLOT_ERRORS):
+                self._milestone_check_failed = True
+                self._log_milestone_error()
+            else:
+                self._milestone_check_failed = False
+
+    def _log_milestone_error(self):
+        now = time.monotonic()
+        if now >= self._milestone_error_log:
+            self.logger.exception("milestone_reconciliation_failed; new entries remain blocked")
+            self._milestone_error_log = now + REPEAT_LOG_SECONDS
 
     def trim_closes(self, timestamp: int):
         earliest = min(timestamp - 3 * DAY * 60, min(self.signals, default=timestamp))
@@ -242,6 +275,7 @@ class StaticCellExecutor:
 
     def _manage_slot(self, signal: _Signal, slot: _Slot, *, poll: bool):
         long = Decimal(str(slot.entry["size"])) > 0
+        draining = self.milestone is not None and self.milestone.paused
         if slot.entry["status"] == "open" and signal.entry_deadline is not None:
             slot.entry = self._cancel(slot.entry)
             if Decimal(str(slot.entry["left"])):
@@ -249,7 +283,8 @@ class StaticCellExecutor:
                                  slot.entry["id"], slot.index, signal.entry_deadline, slot.entry["left"],
                                  slot.entry.get("finish_time"))
             self._collect_fills(slot)
-        elif poll and self.scheduled_stop and slot.entry["status"] == "open":
+        elif poll and (self.scheduled_stop or draining) and slot.entry["status"] == "open":
+            reason = "scheduled_stop" if self.scheduled_stop else "milestone_drain"
             try:
                 slot.entry = self._cancel(slot.entry)
             except SLOT_ERRORS:
@@ -257,8 +292,8 @@ class StaticCellExecutor:
                     self.logger.exception("scheduled_entry_cancel_unconfirmed order=%s; will retry",
                                           slot.entry["id"])
             else:
-                self.logger.info("entry_cancelled order=%s slot=%s reason=scheduled_stop unfilled=%s",
-                                 slot.entry["id"], slot.index, slot.entry["left"])
+                self.logger.info("entry_cancelled order=%s slot=%s reason=%s unfilled=%s",
+                                 slot.entry["id"], slot.index, reason, slot.entry["left"])
                 self._collect_fills(slot)
         elif poll:
             if slot.entry["status"] == "open":
@@ -452,6 +487,8 @@ class StaticCellExecutor:
         ) * tick
 
     def enter(self, timestamp: int, plan: dict[str, torch.Tensor]):
+        if self._milestone_check_failed or (self.milestone is not None and self.milestone.paused):
+            return
         long = bool(plan["is_long"][0])
         active = plan["active"][0].nonzero(as_tuple=True)[0].tolist()
         if not active:
@@ -551,8 +588,10 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
            Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
                   gate_api_secret_env="GATE_DEMO_API_SECRET"))
     logger = setup_runtime_logger(cfg, name=f"chan.static_cell.{mode}")
-    api = GateIoFuturesRestApi(cfg, logger=logger, decimal_sizes=True)
     model = load_static_cell_model(model_path)
+    if isinstance(model, ProductionStaticCellV2):
+        raise RuntimeError("Gate execution for policy V2 is disabled pending replay and funding reconciliation")
+    api = GateIoFuturesRestApi(cfg, logger=logger, decimal_sizes=True)
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
     runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl", live=live)
@@ -579,7 +618,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     try:
         while True:
             began = time.monotonic()
-            runner.poll()
+            if runner.poll():
+                return 1
             if control is not None and control.step(runner):
                 return 0
             if began >= next_memory_check:

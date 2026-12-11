@@ -360,8 +360,8 @@ def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monk
     assert warned_orders() == [1, 2, 1, 2]
 
 
-@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3"])
-def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, reason):
+@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3", "milestone"])
+def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_path, reason):
     class Gate:
         cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=5,
                               gate_account_balance_field="total")
@@ -417,7 +417,20 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, reaso
     elif reason == "max_hold_len":
         now = 400.0
     else:
-        runner.scheduled_stop = True
+        if reason == "milestone":
+            from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
+
+            env = tmp_path / ".env"
+            env.touch()
+            runner.milestone = LiveMilestone(
+                MilestoneState.initial(Decimal(250)), MilestoneStore(env),
+                SimpleNamespace(flat_equity=lambda: None), runner.logger,
+            )
+            runner.on_bar(120, 100, crossed=False)
+            assert runner.milestone.paused
+            runner.enter(120, {})  # A paused runner must not inspect or post an entry plan.
+        else:
+            runner.scheduled_stop = True
         runner.poll()
         assert cancelled == [1]  # The entry remainder is cancelled; the existing TP is untouched.
         assert len(orders) == 2  # Scheduling itself never sends a market close.
@@ -426,7 +439,8 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, reaso
     runner.poll()
     assert cancelled == [1, 2]
     assert (orders[2]["size"], orders[2]["price"], orders[2]["reduce_only"]) == (-1, 0, True)
-    assert f"exit_filled reason={reason}" in caplog.text
+    exit_reason = "t3" if reason == "milestone" else reason
+    assert f"exit_filled reason={exit_reason}" in caplog.text
     assert not runner.signals
 
 
@@ -453,7 +467,7 @@ def test_main_starts_static_cell_policy(monkeypatch, env, args, live):
 
     monkeypatch.setattr(main, "run_static_cell", run)
     assert main.main(args) == 0
-    assert calls == [(Path("chan", "models", "ETH_policy_v1.pkl"), live)]
+    assert calls == [(Path("chan", "models", "ETH_policy_v2.pkl"), live)]
 
 
 @pytest.mark.parametrize("available,safe,attempted", [

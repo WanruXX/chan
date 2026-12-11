@@ -10,11 +10,11 @@ from chan.config.settings import Config
 from chan.static_cell_candles import DAY, LOCAL_EDGE
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.utilities import FeaturePoint
-from jiushu.hsvcm_config import KCol
-from jiushu.hsvcm_features import FEAT_LIST
-from jiushu.hsvcm_local_minus_4h import build_local_minus_4h_volatility
-from jiushu.hsvcm_rank_geometry import local_rank_geometry
-from jiushu.hsvcm_tensor_utils import get_fx_mask
+from common.data_config import KCol
+from common.feature_def import FEAT_LIST
+from common.rank_geometry import local_rank_geometry
+from orfm.training_pipeline import _daily_volatility
+from utils.tensor_utils import get_fx_mask
 
 
 HISTORY_RETAIN_BARS = 3 * DAY
@@ -182,13 +182,13 @@ class StaticCellStream:
             if self.model.mask_unsupported_macro else None,
         )
         ranks = self.model(**features, bcrcm_surprise_warmup=True)
-        volatility = torch.full((1, 2), torch.nan, dtype=torch.float64)
+        volatility = torch.full((1,), torch.nan)
         if len(self.volatility) == DAY + 2:
             trailing = torch.stack(tuple(self.volatility))
             window = trailing.new_zeros((len(trailing), len(KCol)))
             window[:, KCol.CLOSE] = trailing
-            volatility = build_local_minus_4h_volatility(window)[-1:]
-        features.update(price_volatility=volatility, price_volatility_available=volatility.isfinite().all(1))
+            volatility = _daily_volatility(window, DAY)[-1:]
+        features.update(risk_daily_volatility=volatility, risk_daily_volatility_available=volatility.isfinite())
         ready = True
         if self.model.ex_model.include_surprise:
             ex = ranks["ex"]

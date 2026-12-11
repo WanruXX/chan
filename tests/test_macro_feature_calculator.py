@@ -6,7 +6,8 @@ import torch
 from chan.config.settings import Config
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.macro_feature_calculator import MacroRecent4hFeature
-from hsvcm_features import LOCAL_FEAT_NUM, build_macro_features_recent_4h
+from common.feature_def import LOCAL_FEAT_NUM
+from data.feature_builders import build_macro_features_recent_4h
 
 
 def test_t1_stream_matches_training_with_t1_sample_ids():

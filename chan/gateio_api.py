@@ -6,15 +6,13 @@ import json
 import os
 import re
 import time
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
 
 import requests
 
 from chan.config.settings import Config
-from chan.trading_executor import TradeDecision
-from chan.utils.utilities import TradeStatus
 
 
 def _load_dotenv_if_present(path=None):
@@ -123,18 +121,6 @@ class GateIoFuturesRestApi:
             params=params,
         )
 
-    def get_futures_position(self):
-        positions = self._private_request(
-            "GET",
-            f"/futures/{self.cfg.gate_settle}/positions",
-            params={"holding": "true"},
-        )
-        if isinstance(positions, list):
-            return next((position for position in positions if position.get("contract") == self.cfg.gate_contract), None)
-        if isinstance(positions, dict) and positions.get("contract") == self.cfg.gate_contract:
-            return positions
-        return None
-
     def get_futures_ticker(self):
         url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/tickers"
         response = self.session.get(url, params={"contract": self.cfg.gate_contract}, headers=self.headers, timeout=10)
@@ -144,86 +130,6 @@ class GateIoFuturesRestApi:
         if not isinstance(ticker, dict):
             raise ValueError(f"Unexpected Gate.io ticker response: {payload!r}")
         return ticker
-
-    def enter_long(self, decision: TradeDecision):
-        return self._enter_position(TradeStatus.LONG, decision)
-
-    def enter_short(self, decision: TradeDecision):
-        return self._enter_position(TradeStatus.SHORT, decision)
-
-    def close_long(self, decision: TradeDecision):
-        return self._close_position("close_long", decision)
-
-    def close_short(self, decision: TradeDecision):
-        return self._close_position("close_short", decision)
-
-    def _enter_position(self, trade_status: TradeStatus, decision: TradeDecision):
-        rate = Decimal(str(self.cfg.stop_loss_rate))
-        if not rate.is_finite() or not Decimal("0") < rate < Decimal("1"):
-            raise ValueError("stop_loss_rate must be a fraction strictly between zero and one")
-        if decision.entry_price is None or decision.take_profit_price is None:
-            raise ValueError("Maker entry requires entry_price and take_profit_price")
-        entry_price = Decimal(str(decision.entry_price))
-        take_profit_price = Decimal(str(decision.take_profit_price))
-        if not entry_price.is_finite() or entry_price <= 0:
-            raise ValueError("entry_price must be positive and finite")
-        if not take_profit_price.is_finite() or take_profit_price <= 0:
-            raise ValueError("take_profit_price must be positive and finite")
-        if (trade_status == TradeStatus.LONG and take_profit_price <= entry_price) or (trade_status == TradeStatus.SHORT and take_profit_price >= entry_price):
-            raise ValueError("take_profit_price must be profitable for the entry direction")
-        self._set_leverage()
-        account = None if decision.account_balance is not None else self.get_futures_account()
-        stop_loss_price = entry_price * (1 - rate if trade_status == TradeStatus.LONG else 1 + rate)
-        size = self._calculate_order_size(account, entry_price, trade_status, account_balance=decision.account_balance)
-        payload = {
-            "contract": self.cfg.gate_contract,
-            "size": str(size),
-            "price": self._format_decimal(entry_price),
-            "tif": "poc",
-            "text": self._build_order_text(decision),
-            "pos_margin_mode": self.cfg.gate_pos_margin_mode,
-            "tpsl_sl_trigger_price": self._format_decimal(stop_loss_price),
-            "tpsl_tp_trigger_price": self._format_decimal(take_profit_price),
-        }
-        order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
-        if isinstance(order, dict):
-            order.setdefault("size", str(size))
-        if self.logger is not None:
-            self.logger.info(
-                "Gate.io post-only %s order submitted: contract=%s size=%s limit=%s sl=%s order_id=%s",
-                trade_status.name,
-                self.cfg.gate_contract,
-                size,
-                entry_price,
-                payload["tpsl_sl_trigger_price"],
-                order.get("id") if isinstance(order, dict) else None,
-            )
-        return order
-
-    def _close_position(self, auto_size, decision: TradeDecision):
-        close_size = None if decision.order_size is None else -int(decision.order_size)
-        payload = {
-            "contract": self.cfg.gate_contract,
-            "size": "0" if close_size is None else str(close_size),
-            "price": "0",
-            "close": True,
-            "reduce_only": True,
-            "tif": "ioc",
-            "text": self._build_order_text(decision),
-            "market_order_slip_ratio": self.cfg.gate_market_order_slip_ratio,
-            "pos_margin_mode": self.cfg.gate_pos_margin_mode,
-        }
-        if close_size is None:
-            payload["auto_size"] = auto_size
-        order = self._private_request("POST", f"/futures/{self.cfg.gate_settle}/orders", json_body=payload)
-        if self.logger is not None:
-            self.logger.info(
-                "Gate.io close order submitted: contract=%s auto_size=%s order_id=%s",
-                self.cfg.gate_contract,
-                auto_size,
-                order.get("id") if isinstance(order, dict) else None,
-            )
-        return order
 
     def _private_request(self, method, path, params=None, json_body=None):
         if not self.api_key or not self.api_secret:
@@ -274,13 +180,6 @@ class GateIoFuturesRestApi:
         ).hexdigest()
         return {"KEY": api_key, "Timestamp": timestamp, "SIGN": signature}
 
-    def _set_leverage(self):
-        return self._private_request(
-            "POST",
-            f"/futures/{self.cfg.gate_settle}/positions/{self.cfg.gate_contract}/leverage",
-            params={"leverage": self.cfg.gate_leverage},
-        )
-
     def _get_mark_price(self):
         ticker = self.get_futures_ticker()
         price = ticker.get("mark_price") or ticker.get("last") or ticker.get("index_price")
@@ -299,24 +198,6 @@ class GateIoFuturesRestApi:
             raise ValueError(f"Unexpected Gate.io contract response: {spec!r}")
         self._contract_spec = spec
         return spec
-
-    def _calculate_order_size(self, account, mark_price: Decimal, trade_status: TradeStatus, account_balance=None):
-        balance = Decimal(str(account_balance)) if account_balance is not None else Decimal(str(account[self.cfg.gate_account_balance_field]))
-        contract_spec = self._get_contract_spec()
-        multiplier = Decimal(str(contract_spec.get("quanto_multiplier", self.cfg.gate_contract_multiplier)))
-        min_size = int(contract_spec.get("order_size_min", self.cfg.gate_min_order_size))
-        notional = balance * Decimal(str(self.cfg.gate_entry_balance_fraction)) * Decimal(str(self.cfg.gate_leverage))
-        unsigned_size = int((notional / (mark_price * multiplier)).to_integral_value(rounding=ROUND_DOWN))
-        if unsigned_size < min_size:
-            raise ValueError(
-                f"Calculated order size {unsigned_size} is below Gate.io minimum {min_size} for {self.cfg.gate_contract}."
-            )
-        return unsigned_size if trade_status == TradeStatus.LONG else -unsigned_size
-
-    def _build_order_text(self, decision: TradeDecision):
-        transition = decision.transition_type or "unknown"
-        timestamp = int(time.time())
-        return f"{self.cfg.gate_order_text_prefix}-{transition}-{timestamp}"
 
     def _format_decimal(self, value):
         return format(Decimal(str(value)).normalize(), "f")

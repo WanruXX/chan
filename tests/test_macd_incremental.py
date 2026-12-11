@@ -2,16 +2,21 @@ import json
 import logging
 from pathlib import Path
 
+import pytest
 import torch
 
 from chan.config.settings import Config
 from chan.utils.feature_engineer import FeatureContainer
 from chan.utils.utilities import StatusCode
-from scripts.offline_simulation import INIT_BARS
+
+
+INIT_BARS = 1440
 
 
 def _load_fixture_bars():
     path = Path(__file__).resolve().parents[1] / "scripts" / "ETH_USDT_test-2355840-2363040.json"
+    if not path.is_file():
+        pytest.skip("Optional historical MACD fixture is not installed")
     return sorted(json.loads(path.read_text(encoding="utf-8")), key=lambda entry: int(entry["t"]))
 
 

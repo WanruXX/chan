@@ -2,7 +2,7 @@ from collections import deque
 
 import torch
 
-from hsvcm_features import FEAT_LIST, MacroRecent4hResult
+from common.feature_def import FEAT_LIST, MacroRecent4hResult
 
 
 class MacroRecent4hFeature:

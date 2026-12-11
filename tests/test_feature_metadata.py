@@ -1,7 +1,7 @@
 import torch
 
 from chan.utils import utilities
-from hsvcm_features import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft
+from common.feature_def import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft
 
 
 def test_feature_definitions_are_shared_with_jiushu():

@@ -1,6 +1,6 @@
 import torch
 
-from hsvcm_indicators import BollingerBandsCalculator
+from data.indicator_preprossing import BollingerBandsCalculator
 
 
 class BollingerFeature:

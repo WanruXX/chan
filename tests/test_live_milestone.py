@@ -1,0 +1,138 @@
+import logging
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
+from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor
+
+
+class Venue:
+    equity = None
+    confirmed = False
+    lose_response = False
+
+    def __init__(self):
+        self.sent = []
+
+    def flat_equity(self):
+        return self.equity
+
+    def submit_transfer(self, transfer):
+        self.sent.append(transfer)
+        if self.lose_response:
+            raise TimeoutError("Lost transfer response")
+
+    def transfer_confirmed(self, transfer):
+        return self.confirmed and transfer in self.sent
+
+
+@pytest.fixture
+def milestone(tmp_path):
+    env = tmp_path / ".env"
+    original = b"# operator settings\r\nCHAN_V2_INITIAL_BASE_USDT=1000\r\nUNRELATED=keep"
+    env.write_bytes(original)
+    initial = MilestoneState.initial(Decimal(1000))
+    venue = Venue()
+
+    def restart():
+        return LiveMilestone(initial, MilestoneStore(env), venue, logging.getLogger(__name__))
+
+    return restart, venue, env, original
+
+
+def test_drain_waits_for_both_flat_checks_and_splits_final_balance(milestone):
+    restart, venue, env, original = milestone
+    controller = restart()
+    controller.observe_close(Decimal(3900))
+    assert not controller.paused
+    controller.observe_close(Decimal(4200))
+    controller = restart()
+    assert controller.paused
+    venue.equity = Decimal(4100)
+    controller.advance(locally_flat=False)
+    venue.equity = None
+    controller.advance(locally_flat=True)
+    assert not venue.sent
+    venue.equity = Decimal(4100)
+    controller.advance(locally_flat=True)
+    transfer, = venue.sent
+    assert transfer.to_pool == Decimal(2480)
+    assert controller.paused
+    venue.equity = transfer.base
+    venue.confirmed = True
+    controller.advance(locally_flat=True)
+    assert not controller.paused
+    assert restart().state == MilestoneState(Decimal(1620), Decimal(6480), Decimal(12960), stage=1)
+    assert env.read_bytes().startswith(original + b"\r\n")
+
+
+def test_unknown_transfer_requires_reconciliation_and_is_not_resubmitted(milestone):
+    restart, venue, _, _ = milestone
+    controller = restart()
+    controller.observe_close(Decimal(4000))
+    venue.equity = Decimal(4000)
+    venue.lose_response = True
+    with pytest.raises(TimeoutError):
+        controller.advance(locally_flat=True)
+    transfer, = venue.sent
+    controller = restart()
+    controller.advance(locally_flat=True)
+    assert controller.paused
+    assert venue.sent == [transfer]
+    venue.confirmed = True
+    with pytest.raises(RuntimeError, match="flat futures reset balance"):
+        controller.advance(locally_flat=True)
+    assert controller.paused
+    venue.equity = transfer.base
+    controller.advance(locally_flat=True)
+    assert not controller.paused
+    assert venue.sent == [transfer]
+
+
+def test_checkpoint_failure_blocks_entries_and_does_not_transfer(milestone, monkeypatch):
+    restart, venue, _, _ = milestone
+    controller = restart()
+    controller.observe_close(Decimal(4000))
+    venue.equity = Decimal(4000)
+
+    def fail(_):
+        raise OSError("Disk write failed")
+
+    monkeypatch.setattr(controller.store, "save", fail)
+    with pytest.raises(OSError):
+        controller.advance(locally_flat=True)
+    assert controller.paused
+    controller.advance(locally_flat=True)
+    assert not venue.sent
+
+
+@pytest.mark.parametrize(("spot", "pool"), [(999, 4000), (1000, 0)])
+def test_liquidation_refill_shortfall_stays_paused_until_confirmed_flat(milestone, spot, pool):
+    restart, venue, env, _ = milestone
+    MilestoneStore(env).save(MilestoneState(Decimal(1000), Decimal(pool), Decimal(8000)))
+    controller = restart()
+    assert not controller.check_liquidation_refill(Decimal(spot))
+    controller = restart()
+    assert controller.paused
+    assert not controller.check_liquidation_refill(Decimal(5000))
+    controller.advance(locally_flat=True)
+    assert not venue.sent
+    assert not controller.shutdown_ready(locally_flat=True)
+    runner = StaticCellExecutor(
+        SimpleNamespace(cfg=SimpleNamespace(gate_host=DEMO_HOST, max_hold_len=180)),
+        None, logging.getLogger(__name__), milestone=controller,
+    )
+    assert not runner.poll()
+    venue.equity = Decimal(0)
+    assert not controller.shutdown_ready(locally_flat=False)
+    assert runner.poll()
+
+
+def test_exact_available_base_does_not_request_shutdown(milestone):
+    restart, venue, _, _ = milestone
+    controller = restart()
+    assert controller.check_liquidation_refill(Decimal(1000))
+    assert not controller.paused
+    assert not venue.sent

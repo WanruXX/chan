@@ -9,22 +9,23 @@ from typing import TYPE_CHECKING
 import torch
 
 import chan  # Initializes Jiushu's import path.
-from jiushu.hsvcm_config import DataConfig, KCol, Task
-from jiushu.hsvcm_features import (
-    FEAT_LIST, build_local_features_full, build_macro_features_recent_4h, build_rank_surprise_features,
-    create_curr_id_to_index,
+from common.data_config import DataConfig, KCol, MODEL_DAY_KLINES
+from common.feature_def import FEAT_LIST
+from common.train_config import Task
+from data.feature_builders import (
+    build_local_features_full, build_macro_features_recent_4h, build_rank_surprise_features,
 )
-from jiushu.hsvcm_indicators import BollingerBandsCalculator, MacdCalculator, remove_successive_same_macd
-from jiushu.hsvcm_local_minus_4h import build_local_minus_4h_volatility
-from jiushu.hsvcm_targets import extended_exit_end_bank, get_observed_rate_until_x, next_cross_endpoints
-from jiushu.hsvcm_tensor_utils import get_fx_mask
-from jiushu.policy_v1_inference import static_cell_inputs
+from data.indicator_preprossing import BollingerBandsCalculator, MacdCalculator, remove_successive_same_macd
+from data.targets import extended_exit_end_bank, get_observed_rate_until_x, next_cross_endpoints
+from orfm.training_pipeline import _daily_volatility
+from policy.policy_v1_inference import static_cell_inputs
+from utils.tensor_utils import create_curr_id_to_index, get_fx_mask
 
 if TYPE_CHECKING:
-    from jiushu.policy_v1_inference import ProductionStaticCellV1
+    from policy.policy_v1_inference import ProductionStaticCellV1
 
 
-DAY = 1440
+DAY = MODEL_DAY_KLINES
 TIMESTAMP_ORIGIN = 1640995200  # Native candle ID zero: 2022-01-01 00:00 UTC.
 LOCAL_EDGE = 240  # The batch local builder excludes this many rows at each edge.
 
@@ -114,8 +115,8 @@ def reconstruct_inputs(market: torch.Tensor, native_start: int, score_start: int
     end_bank = extended_exit_end_bank(cross_bank)
     maturity = end_bank[ids - 1]
     available = observed.isfinite() & (maturity < len(market))
-    volatility = build_local_minus_4h_volatility(market)[ids]
-    context = dict(price_volatility=volatility, price_volatility_available=volatility.isfinite().all(1))
+    volatility = _daily_volatility(market, DAY)[ids]
+    context = dict(risk_daily_volatility=volatility, risk_daily_volatility_available=volatility.isfinite())
     ready = torch.ones_like(available)
     if model.ex_model.include_surprise:
         side = inputs["is_long"]

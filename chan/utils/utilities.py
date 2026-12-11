@@ -3,7 +3,7 @@ import datetime
 from dataclasses import dataclass, fields
 import torch
 
-from hsvcm_features import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft, MacroRecent4hResult
+from common.feature_def import DISCRETE_FEATURES, FEAT_LIST, LOCAL_FEAT_NUM, Ft, MacroRecent4hResult
 
 
 SEC_IN_MIN = 60
@@ -22,12 +22,6 @@ class StatusCode(Enum):
     REINIT_REQUIRED = 5
     STOPPED = 6
     REFRESHING = 7
-
-class TradeStatus(Enum):
-    LONG = 1
-    SHORT = -1
-    EMPTY = 0
-
 
 class TradingPointType(Enum):
     T1 = "t1"
