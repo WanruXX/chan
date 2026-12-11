@@ -1,3 +1,4 @@
 [submodule "jiushu"]
 	path = jiushu
 	url = https://github.com/WanruXX/jiushu.git
+	branch = main
