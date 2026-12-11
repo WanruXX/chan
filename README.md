@@ -49,14 +49,21 @@ settings. It does not retry an uncertain transfer; it waits for confirmation
 of that exact transfer and the new balance before unpausing.
 
 For a confirmed liquidation, the live refill guard requires the full current
-base to be covered by both available spot funds and the virtual pool. On a
-confirmed shortfall it records a shutdown reason, allows no partial refill
-or new entries, and exits only after reconciliation confirms flatness. The
-checkpoint keeps the runner stopped across restarts pending operator review.
+base to be covered by both available spot funds and the virtual pool. Chan
+waits until the next UTC day and requires a confirmed flat futures account
+with zero remaining equity before requesting the refill. Once the transfer
+and resulting balance are confirmed, it deducts that amount from the
+persisted pool without changing the stage, base or target. An uncertain
+transfer keeps entries paused and is not resubmitted. On a confirmed shortfall,
+Chan records a shutdown reason, allows no partial refill or new entries, and
+exits only after confirming flatness. The checkpoint keeps the runner stopped
+across restarts pending operator review.
 
-This controller has been tested with a fake venue. The V2 CLI remains disabled:
-it does not yet wire up Gate liquidation detection, transfers, or live order
-recovery after a restart. The offline replay still applies milestone resets immediately, as
+The Gate funding adapter checks the exact transfer record and verifies both
+balances. A missing status (including `ORDER_NOT_EXISTS`) is unconfirmed,
+even when balances match; Chan does not retry the transfer. The V2 CLI remains
+disabled until liquidation detection and live order recovery are wired in.
+The offline replay still applies milestone resets immediately, as
 specified by the historical policy.
 
 ## Static-cell v1 replay
@@ -173,6 +180,45 @@ Linux it also checks available RAM every 30 seconds and attempts an early trim
 below 512 MiB, at most once every five minutes. It skips a trim if it would
 discard indicators' required recent anchors. The static-cell runner does not
 attach a fixed price stop to entry orders; its max-hold safeguard remains in place.
+
+### Update the model without restarting
+
+Run this as the same user as the service, with a trusted, readable policy bundle:
+
+```shell
+chan-live-trader update --model-path /opt/chan/chan/models/replacement.pkl
+```
+
+The EC2 setup installs `chan-live-trader`; on an existing deployment you can
+also run `/opt/chan/.venv/bin/python /opt/chan/main.py update --model-path …`.
+The command acknowledges the request; check the runtime log for
+`model_update_activated` or `model_update_failed`.
+
+Chan pauses new entries while loading and warming up the replacement. After
+validation it cancels unfilled entry quantities and reconciles any fills
+that raced cancellation. Existing fills stay on their original model and
+exit schedule. Chan records the replacement in `chan-runtime.yaml` only
+after it can switch safely, then resumes new entries. The service uses that
+saved path on restart. The generated file uses YAML-compatible JSON; leave
+credentials and funding state in `.env`. Live V2 bundles are still rejected.
+
+### Manual Gate transfer smoke test
+
+Run from the checkout. The command previews by default without reading `.env`
+or contacting Gate:
+
+```powershell
+python -m scripts.gate_transfer_smoke --direction spot-to-futures --amount 1000 --id chan-smoke-in-001
+```
+
+Add `--submit` only to send a real transfer using the configured Gate API
+credentials. If confirmation is missing, use `--status` with the **same**
+amount, direction, and ID, or check Gate's transfer history. If Gate returned
+a transaction ID, pass it as `--tx-id` with `--status`. Do not retry
+with a new ID. To transfer back, first confirm the inbound transfer, then
+use `--direction futures-to-spot` with a different unused ID. Run while Chan
+is stopped, before initializing its live funding state: this manual test does
+not update the virtual pool checkpoint.
 
 ## Tests
 

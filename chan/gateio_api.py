@@ -142,6 +142,7 @@ class GateIoFuturesRestApi:
         request_path = self.cfg.gate_prefix + path
         headers = {**self.headers, **self._size_headers}
         headers.update(self._gen_sign(method, request_path, query_param, body))
+        wallet_request = path.startswith("/wallet/")
         response = self.session.request(
             method,
             self.cfg.gate_host + request_path,
@@ -149,7 +150,10 @@ class GateIoFuturesRestApi:
             data=body if body else None,
             headers=headers,
             timeout=10,
+            **({"allow_redirects": False} if wallet_request else {}),
         )
+        if wallet_request and 300 <= response.status_code < 400:
+            raise requests.HTTPError("Unexpected redirect for a signed Gate wallet request", response=response)
         try:
             response.raise_for_status()
         except requests.HTTPError as exc:

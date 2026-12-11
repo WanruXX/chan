@@ -62,6 +62,8 @@ EOF
 fi
 
 sudo cp "$APP_DIR/deploy/chan-live-trader.service" /etc/systemd/system/chan-live-trader.service
+sudo install -m 755 "$APP_DIR/deploy/chan-live-trader" "$APP_DIR/.venv/bin/chan-live-trader"
+sudo ln -sfn "$APP_DIR/.venv/bin/chan-live-trader" /usr/local/bin/chan-live-trader
 sudo systemctl daemon-reload
 sudo systemctl enable chan-live-trader.service
 

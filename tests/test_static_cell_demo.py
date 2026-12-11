@@ -1,5 +1,6 @@
 import json
 import logging
+from concurrent.futures import Future
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -360,7 +361,7 @@ def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monk
     assert warned_orders() == [1, 2, 1, 2]
 
 
-@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3", "milestone"])
+@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3", "milestone", "model_update"])
 def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_path, reason):
     class Gate:
         cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=5,
@@ -406,6 +407,7 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
     now = 160.0
     orders[0]["left"] = 1  # Two of three entry contracts filled.
     runner.poll()
+    runner.model = SimpleNamespace(policy_update_t1=lambda *args: pytest.fail("Older fills must use their entry model"))
     runner.on_bar(120, 100, crossed=False)
     assert orders[1]["size"] == -2
     now = 399.999
@@ -417,7 +419,10 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
     elif reason == "max_hold_len":
         now = 400.0
     else:
-        if reason == "milestone":
+        if reason == "model_update":
+            runner.model_update_paused = runner.model_update_draining = True
+            runner.enter(120, {})
+        elif reason == "milestone":
             from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
 
             env = tmp_path / ".env"
@@ -439,9 +444,65 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
     runner.poll()
     assert cancelled == [1, 2]
     assert (orders[2]["size"], orders[2]["price"], orders[2]["reduce_only"]) == (-1, 0, True)
-    exit_reason = "t3" if reason == "milestone" else reason
+    exit_reason = "t3" if reason in {"milestone", "model_update"} else reason
     assert f"exit_filled reason={exit_reason}" in caplog.text
     assert not runner.signals
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_model_update_persists_only_after_warmup_and_entry_reconciliation(tmp_path, monkeypatch, valid):
+    from chan.config.runtime import configured_model, save_model
+
+    model_path = tmp_path / "replacement.pkl"
+    model_path.touch()
+    config_path = tmp_path / "chan-runtime.yaml"
+    old, new = object(), object()
+    fetched = []
+    stream = SimpleNamespace(append=lambda index, _: fetched.append(index))
+    orders = [{"reduce_only": False}]
+    runner = SimpleNamespace(
+        model=old, signals={}, model_update_paused=False, model_update_draining=False,
+        api=SimpleNamespace(cfg=object(), get_open_contract_orders=lambda: orders),
+    )
+    update = static_cell_demo._ModelUpdate(runner, logging.getLogger(__name__))
+    future = Future()
+    monkeypatch.setattr(update.worker, "submit", lambda *args: future)
+    monkeypatch.setattr(static_cell_demo, "save_model", lambda path: save_model(path, config_path))
+    update.queue(model_path, 120)
+    assert runner.model_update_paused and not runner.model_update_draining
+    update.append(2, torch.tensor([1.]))
+    assert update.step() is None
+    if not valid:
+        future.set_exception(ValueError("invalid bundle"))
+        assert update.step() is None
+        assert runner.model is old and not runner.model_update_paused
+        assert not config_path.exists()
+        return
+    future.set_result((new, stream))
+    assert update.step() is None
+    assert runner.model_update_draining
+    assert runner.model is old and not config_path.exists()
+    orders[0]["reduce_only"] = True
+    update.next_verify = 0
+    assert update.step() is stream
+    assert fetched == [2]
+    assert runner.model is new and not runner.model_update_paused
+    assert configured_model(config_path) == model_path
+
+
+def test_update_cli_checks_path_before_contacting_runner(tmp_path, monkeypatch):
+    import main
+
+    calls = []
+    model_path = tmp_path / "replacement model.pkl"
+    monkeypatch.setattr(main, "request_model_update", lambda socket, model: calls.append((socket, model)) or 0)
+    with pytest.raises(SystemExit) as exc:
+        main.main(["update", "--model-path", str(model_path)])
+    assert exc.value.code == 2
+    assert not calls
+    model_path.touch()
+    assert main.main(["update", "--model-path", str(model_path)]) == 0
+    assert calls == [(main.SOCKET_PATH, model_path.resolve())]
 
 
 @pytest.mark.parametrize(("env", "args", "live"), [

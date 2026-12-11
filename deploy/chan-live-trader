@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+APP_DIR=$(dirname "$(dirname "$(dirname "$(readlink -f "$0")")")")
+exec "$APP_DIR/.venv/bin/python" "$APP_DIR/main.py" "$@"

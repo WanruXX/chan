@@ -6,11 +6,13 @@ from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import time
 from typing import Protocol
 from uuid import uuid4
 
 
 _KEY = "CHAN_V2_MILESTONE_STATE="
+_UTC_DAY = 86400
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,8 @@ class Transfer:
     base: Decimal
     pool: Decimal
     target: Decimal
+    spot_before: Decimal | None = None
+    tx_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,8 @@ class MilestoneState:
     draining: bool = False
     transfer: Transfer | None = None
     shutdown_reason: str | None = None
+    liquidation_at: int | None = None
+    last_refilled_at: int | None = None
 
     @classmethod
     def initial(cls, base: Decimal):
@@ -55,14 +61,20 @@ class MilestoneStore:
         row = json.loads(rows[0], parse_float=Decimal)
         transfer = row.pop("transfer")
         if transfer is not None:
-            transfer = Transfer(transfer["id"], *(Decimal(transfer[k]) for k in ("to_pool", "base", "pool", "target")))
+            spot_before = transfer.get("spot_before")
+            transfer = Transfer(
+                transfer["id"], *(Decimal(transfer[k]) for k in ("to_pool", "base", "pool", "target")),
+                spot_before=None if spot_before is None else Decimal(spot_before), tx_id=transfer.get("tx_id"),
+            )
         for key in ("base", "pool", "target"):
             row[key] = Decimal(row[key])
             if not row[key].is_finite() or row[key] < 0 or (row[key] == 0 and key != "pool"):
                 raise ValueError("Invalid live milestone balance or target")
         state = MilestoneState(**row, transfer=transfer)
         if transfer is not None and not state.draining:
-            raise ValueError("Pending milestone transfer without a drain")
+            raise ValueError("Pending funding transfer without a drain")
+        if state.liquidation_at is not None and not state.draining:
+            raise ValueError("Pending liquidation refill without a drain")
         return state
 
     def save(self, state: MilestoneState) -> None:
@@ -103,12 +115,16 @@ class MilestoneStore:
 
 
 class MilestoneVenue(Protocol):
+    def available_spot(self) -> Decimal:
+        """Return confirmed transferable USDT from spot."""
+        ...
+
     def flat_equity(self) -> Decimal | None:
         """Return marked equity only when positions and orders are confirmed absent."""
         ...
 
-    def submit_transfer(self, transfer: Transfer) -> None:
-        """Submit the exact signed amount once, or raise without assuming success."""
+    def submit_transfer(self, transfer: Transfer) -> str | None:
+        """Submit once and return the venue's transaction ID if supplied."""
         ...
 
     def transfer_confirmed(self, transfer: Transfer) -> bool:
@@ -154,31 +170,68 @@ class LiveMilestone:
             self._checkpoint(replace(self.state, draining=True))
             self.logger.info("milestone_drain_started stage=%s", self.state.stage)
 
-    def advance(self, *, locally_flat: bool) -> None:
+    def observe_liquidation(self, confirmed_at: int) -> None:
+        """Persist a confirmed exchange liquidation time in Unix seconds."""
+        if confirmed_at <= 0:
+            raise ValueError("Invalid liquidation timestamp")
+        if self.state.shutdown_reason is not None or (
+            self.state.last_refilled_at is not None and confirmed_at <= self.state.last_refilled_at
+        ) or confirmed_at == self.state.liquidation_at:
+            return
+        if self.state.transfer is not None or self.state.liquidation_at is not None:
+            raise RuntimeError("Reconcile pending funding before recording another liquidation")
+        self._checkpoint(replace(self.state, draining=True, liquidation_at=confirmed_at))
+        self.logger.warning("liquidation_refill_pending stage=%s liquidation_at=%s", self.state.stage, confirmed_at)
+
+    def advance(self, *, locally_flat: bool, now: int | None = None) -> None:
         if (self._checkpoint_failed or self.state.shutdown_reason is not None
                 or not self.state.draining or not locally_flat):
             return
         transfer = self.state.transfer
+        liquidation = self.state.liquidation_at
         if transfer is None:
+            if liquidation is not None and (int(time()) if now is None else now) < (
+                liquidation // _UTC_DAY + 1
+            ) * _UTC_DAY:
+                return
             equity = self.venue.flat_equity()
             if equity is None:
                 return
-            if not equity.is_finite() or equity <= 0:
-                raise RuntimeError("Cannot reset milestone without positive confirmed futures equity")
-            combined = equity + self.state.pool
-            base = combined / 5
-            pool = combined - base
-            transfer = Transfer(uuid4().hex, equity - base, base, pool, pool + 4 * base)
+            if liquidation is not None:
+                if not equity.is_finite() or equity != 0:
+                    raise RuntimeError("Refill requires a confirmed zero futures balance after liquidation")
+                spot_before = self.venue.available_spot()
+                if not self.check_liquidation_refill(spot_before):
+                    return
+                base = self.state.base
+                transfer = Transfer(uuid4().hex, -base, base, self.state.pool - base, self.state.target, spot_before)
+            else:
+                if not equity.is_finite() or equity <= 0:
+                    raise RuntimeError("Cannot reset milestone without positive confirmed futures equity")
+                combined = equity + self.state.pool
+                base = combined / 5
+                pool = combined - base
+                delta = equity - base
+                spot_before = self.venue.available_spot() if delta else None
+                transfer = Transfer(uuid4().hex, delta, base, pool, pool + 4 * base, spot_before)
             self._checkpoint(replace(self.state, transfer=transfer))
             if transfer.to_pool:
-                self.venue.submit_transfer(transfer)
+                tx_id = self.venue.submit_transfer(transfer)
+                if tx_id is not None:
+                    transfer = replace(transfer, tx_id=tx_id)
+                    self._checkpoint(replace(self.state, transfer=transfer))
         if transfer.to_pool and not self.venue.transfer_confirmed(transfer):
             return
         if self.venue.flat_equity() != transfer.base:
-            raise RuntimeError("Confirmed milestone transfer does not match the flat futures reset balance")
-        self._checkpoint(MilestoneState(transfer.base, transfer.pool, transfer.target, stage=self.state.stage + 1))
-        self.logger.info("milestone_reset_confirmed stage=%s base=%s pool=%s target=%s",
-                         self.state.stage, transfer.base, transfer.pool, transfer.target)
+            raise RuntimeError("Confirmed funding transfer does not match the flat futures reset balance")
+        self._checkpoint(MilestoneState(
+            transfer.base, transfer.pool, transfer.target,
+            stage=self.state.stage + (liquidation is None),
+            last_refilled_at=liquidation if liquidation is not None else self.state.last_refilled_at,
+        ))
+        event = "milestone_reset" if liquidation is None else "liquidation_refill"
+        self.logger.info("%s_confirmed stage=%s base=%s pool=%s target=%s",
+                         event, self.state.stage, transfer.base, transfer.pool, transfer.target)
 
     def _checkpoint(self, state: MilestoneState) -> None:
         self._checkpoint_failed = True

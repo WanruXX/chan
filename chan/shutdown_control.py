@@ -1,5 +1,6 @@
 """Interactive, local shutdown control for the systemd runner."""
 
+import json
 import logging
 import os
 import socket
@@ -124,7 +125,7 @@ class ShutdownControl:
         self._next_check = time.monotonic() + 30
         return False
 
-    def step(self, runner) -> bool:
+    def step(self, runner, queue_update=None) -> bool:
         if self.approved:
             return self._check_flat(runner)
 
@@ -150,7 +151,7 @@ class ShutdownControl:
             self._decline("Confirmation expired.")
             return False
         try:
-            chunk = self.client.recv(16)
+            chunk = self.client.recv(4096)
         except BlockingIOError:
             return False
         except OSError as exc:
@@ -160,6 +161,21 @@ class ShutdownControl:
             self._disconnect()
             return False
         self._reply += chunk
+        prefix = b"UPDATE "
+        if queue_update is not None and (prefix.startswith(self._reply) or self._reply.startswith(prefix)):
+            if len(self._reply) > 16384:
+                self._decline("Model update request is too large.")
+            elif self._reply.endswith(b"\n"):
+                try:
+                    if self.scheduled:
+                        raise RuntimeError("Cancel the scheduled stop before updating the model")
+                    queue_update(Path(json.loads(self._reply[len(prefix):])))
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    self._decline(f"Model update rejected: {exc}")
+                else:
+                    self._send("DONE Model update queued; check the runtime log for activation or failure.\n")
+                    self._disconnect()
+            return False
         commands = (b"YES\n", b"SCHEDULE\n", b"RESUME\n", b"NO\n")
         if self._reply not in commands and any(command.startswith(self._reply) for command in commands):
             return False
@@ -207,6 +223,24 @@ class ShutdownControl:
         self.logger.info("Shutdown not started: %s", message)
         self._send(f"ABORT {message} Chan will keep running.\n")
         self._disconnect()
+
+
+def request_model_update(path: Path, model: Path) -> int:
+    try:
+        with _local_socket() as client:
+            client.settimeout(30)
+            client.connect(str(path))
+            client.sendall(b"UPDATE " + json.dumps(str(model)).encode() + b"\n")
+            with client.makefile(encoding="utf-8") as lines:
+                for line in lines:
+                    if line.startswith(("DONE ", "ABORT ")):
+                        print(line.split(" ", 1)[1].strip())
+                        return int(line.startswith("ABORT "))
+    except OSError as exc:
+        print(f"Could not request model update: {exc}")
+        return 1
+    print("Chan did not acknowledge the model update")
+    return 1
 
 
 def request_shutdown(path: Path = SOCKET_PATH, *, resume: bool = False) -> int:

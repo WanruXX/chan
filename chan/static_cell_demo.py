@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import sys
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pickle import UnpicklingError
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 from uuid import uuid4
@@ -15,11 +18,13 @@ from requests import HTTPError, RequestException
 from requests.exceptions import JSONDecodeError
 
 from chan.config.settings import Config
+from chan.config.runtime import save_model
 from chan.gateio_api import GateIoFuturesRestApi
 from chan.live_milestone import LiveMilestone
 from chan.models.model_loader import load_static_cell_model
 from chan.shutdown_control import ShutdownControl
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
+from chan.static_cell_executor import StaticCellModel
 from chan.static_cell_stream import StaticCellStream
 from chan.utils.logging_utils import setup_runtime_logger
 from chan.utils.utilities import SEC_IN_MIN
@@ -96,6 +101,7 @@ class _Signal:
     crosses: int = 0
     entry_deadline: int | None = None
     exit_deadline: int | None = None
+    model: StaticCellModel | None = None
 
 
 def _filled(order: dict) -> Decimal:
@@ -137,6 +143,8 @@ class StaticCellExecutor:
         self.signals: dict[int, _Signal] = {}
         self.closes: dict[int, float] = {}
         self.scheduled_stop = False
+        self.model_update_paused = False
+        self.model_update_draining = False
         self.milestone = milestone
         self._milestone_check_failed = False
         self._milestone_error_log = 0.
@@ -283,8 +291,9 @@ class StaticCellExecutor:
                                  slot.entry["id"], slot.index, signal.entry_deadline, slot.entry["left"],
                                  slot.entry.get("finish_time"))
             self._collect_fills(slot)
-        elif poll and (self.scheduled_stop or draining) and slot.entry["status"] == "open":
-            reason = "scheduled_stop" if self.scheduled_stop else "milestone_drain"
+        elif poll and (self.scheduled_stop or draining or self.model_update_draining) and slot.entry["status"] == "open":
+            reason = ("scheduled_stop" if self.scheduled_stop else
+                      "milestone_drain" if draining else "model_update")
             try:
                 slot.entry = self._cancel(slot.entry)
             except SLOT_ERRORS:
@@ -365,7 +374,8 @@ class StaticCellExecutor:
         filled[0, slot.index] = True
         close = torch.full_like(signal.plan["entry_price"], torch.nan)
         close[0, slot.index] = self.closes[lot.bar]
-        update = self.model.policy_update_t1(signal.plan, close, filled)
+        model = self.model if signal.model is None else signal.model
+        update = model.policy_update_t1(signal.plan, close, filled)
         if bool(update["post_exit"][0, slot.index]):
             price = self._round_price(float(update["exit_price"][0, slot.index]), buy=not long)
             lot.exit_order = self._submit_exit(lot, long, price)
@@ -487,7 +497,8 @@ class StaticCellExecutor:
         ) * tick
 
     def enter(self, timestamp: int, plan: dict[str, torch.Tensor]):
-        if self._milestone_check_failed or (self.milestone is not None and self.milestone.paused):
+        if (self.model_update_paused or self._milestone_check_failed
+                or (self.milestone is not None and self.milestone.paused)):
             return
         long = bool(plan["is_long"][0])
         active = plan["active"][0].nonzero(as_tuple=True)[0].tolist()
@@ -504,7 +515,7 @@ class StaticCellExecutor:
         leverage = Decimal(self.api.cfg.gate_leverage)
         margin_limit = equity * MAX_ACTIVE_MARGIN_FRACTION
         active_margin = sum(slot.active_margin() for s in self.signals.values() for slot in s.slots)
-        signal = _Signal(plan)
+        signal = _Signal(plan, model=self.model)
         self.signals[timestamp] = signal
         for index in active:
             fraction = Decimal(str(float(plan["margin"][0, index])))
@@ -540,6 +551,104 @@ def _load_history(api, start: int, end: int) -> list[dict]:
         candles.update({bar["t"]: bar for bar in api.get_kline_data(start=first, end=last - 1)
                         if first <= bar["t"] < last})
     return [candles[timestamp] for timestamp in sorted(candles)]
+
+
+def _warm_stream(api, model, cfg, end):
+    bootstrap = 3 * DAY
+    candles = _load_history(api, end - bootstrap * 60, end)
+    start = (end - bootstrap * 60 - TIMESTAMP_ORIGIN) // 60
+    market = decode_candles(candles, TIMESTAMP_ORIGIN, start, start + bootstrap, log_volume=False)
+    stream = StaticCellStream(model, cfg)
+    for index, candle in enumerate(market, start=start):
+        stream.append(index, candle)
+    return stream
+
+
+def _prepare_update(path, cfg, end):
+    model = load_static_cell_model(path)
+    if isinstance(model, ProductionStaticCellV2):
+        raise ValueError("Gate execution for policy V2 is disabled pending replay and funding reconciliation")
+    api = GateIoFuturesRestApi(cfg)
+    try:
+        return model, _warm_stream(api, model, cfg, end)
+    finally:
+        api.session.close()
+
+
+class _ModelUpdate:
+    def __init__(self, runner, logger):
+        self.runner, self.logger = runner, logger
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chan-model")
+        self.future = None
+        self.candidate = None
+        self.pending = deque()
+        self.next_verify = 0.
+
+    def queue(self, path: Path, end: int):
+        if self.future is not None or self.candidate is not None:
+            raise RuntimeError("A model update is already in progress")
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("Model update requires an existing absolute path")
+        self.path = path
+        self.future = self.worker.submit(_prepare_update, path, self.runner.api.cfg, end)
+        self.runner.model_update_paused = True
+        self.logger.info("model_update_started path=%s", path)
+
+    def append(self, native_id, candle):
+        if self.runner.model_update_paused:
+            if len(self.pending) < 3 * DAY + 1:
+                self.pending.append((native_id, candle.clone()))
+
+    def step(self):
+        try:
+            if self.future is not None:
+                if not self.future.done():
+                    return None
+                completed, self.future = self.future, None
+                self.candidate = completed.result()
+                self.runner.model_update_draining = True
+            if self.candidate is None:
+                return None
+            if len(self.pending) > 3 * DAY:
+                raise RuntimeError("Replacement stream fell too far behind")
+            model, stream = self.candidate
+            for _ in range(min(len(self.pending), 20)):
+                index, candle = self.pending.popleft()
+                stream.append(index, candle)
+            if self.pending or any(
+                not slot.archived and (slot.entry["status"] == "open" or slot.accounted < _filled(slot.entry))
+                for signal in self.runner.signals.values() for slot in signal.slots
+            ):
+                return None
+            now = time.monotonic()
+            if now < self.next_verify:
+                return None
+            try:
+                orders = self.runner.api.get_open_contract_orders()
+                if not isinstance(orders, list) or any(
+                    order.get("reduce_only", order.get("is_reduce_only")) is not True for order in orders
+                ):
+                    raise ValueError("Cannot verify that all Gate entry orders were cancelled")
+            except SLOT_ERRORS:
+                self.next_verify = now + REPEAT_LOG_SECONDS
+                self.logger.exception("model_update_waiting_for_entry_reconciliation")
+                return None
+            save_model(self.path)
+        except (OSError, EOFError, ImportError, AttributeError, UnpicklingError, *SLOT_ERRORS):
+            self.logger.exception("model_update_failed; keeping the previous model")
+            self._clear()
+            return None
+        self.runner.model = model
+        self.logger.info("model_update_activated path=%s", self.path)
+        self._clear()
+        return stream
+
+    def _clear(self):
+        self.candidate = None
+        self.pending.clear()
+        self.next_verify = 0.
+        self.runner.model_update_draining = False
+        self.runner.model_update_paused = False
 
 
 def _require_hedge_mode(account: dict):
@@ -596,22 +705,15 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     _require_flat_contract(api, mode)
     runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl", live=live)
     # Keep one extra day for EMA/feature startup before collecting 24-hour donors.
-    bootstrap = 3 * DAY
     end = int(time.time()) // 60 * 60
-    candles = _load_history(api, end - bootstrap * 60, end)
-    start_id = (end - bootstrap * 60 - TIMESTAMP_ORIGIN) // 60
-    market = decode_candles(candles, TIMESTAMP_ORIGIN, start_id, start_id + bootstrap, log_volume=False)
-    stream = StaticCellStream(model, cfg)
-    for i, candle in enumerate(market, start=start_id):
-        stream.append(i, candle)
-    warmup_bars = len(candles)
-    del candles, market
+    stream = _warm_stream(api, model, cfg, end)
     candle = None
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
     api.set_static_cell_leverage()
     control = ShutdownControl(shutdown_socket, logger) if shutdown_socket is not None else None
-    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, warmup_bars)
+    update = _ModelUpdate(runner, logger) if control is not None else None
+    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(stream.local.closes))
     next_memory_check = time.monotonic() if sys.platform == "linux" else float("inf")
     next_pressure_trim = 0.0
     next_memory_error_log = 0.0
@@ -620,7 +722,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
             began = time.monotonic()
             if runner.poll():
                 return 1
-            if control is not None and control.step(runner):
+            queue_update = None if update is None else lambda path: update.queue(path, end)
+            if control is not None and control.step(runner, queue_update):
                 return 0
             if began >= next_memory_check:
                 next_memory_check = began + MEMORY_CHECK_SECONDS
@@ -647,14 +750,21 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                     for index, (bar, candle) in enumerate(zip(new, market), start=next_id):
                         crossed, signal = stream.append(index, candle)
                         runner.on_bar(bar["t"], float(bar["c"]), crossed=crossed)
+                        if update is not None:
+                            update.append(index, candle)
                         if stream.trimmed:
                             runner.trim_closes(bar["t"])
                             logger.info("Trimmed %s candle history to %s completed bars", mode, len(stream.local.closes))
                     end = latest
                     if (signal is not None and signal.ready and latest == now and int(time.time()) - latest < 60
                             and (control is None or not control.paused)):
-                        _enter_latest(runner, model, signal.model_inputs(),
+                        _enter_latest(runner, runner.model, signal.model_inputs(),
                                       candle[KCol.CLOSE].reshape(1), new[-1]["t"])
+            if update is not None and not control.paused:
+                replacement = update.step()
+                if replacement is not None:
+                    stream = replacement
+                    model = runner.model
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
     except KeyboardInterrupt:
         logger.info("Gate.io %s runner interrupted", mode)
@@ -662,6 +772,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     finally:
         if control is not None:
             control.close()
+        if update is not None:
+            update.worker.shutdown(wait=False, cancel_futures=True)
         if runner.signals:
             logger.warning("%s runner stopped with tracked orders; check and reconcile the account", mode)
 

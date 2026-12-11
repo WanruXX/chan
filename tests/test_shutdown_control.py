@@ -11,6 +11,7 @@ from chan.shutdown_control import ShutdownControl, request_shutdown
 @pytest.mark.parametrize("reply,changed,resume", [
     (b"NO\n", False, False), (b"YES\n", True, False), (b"YES\n", False, False),
     (b"SCHEDULE\n", False, False), (b"SCHEDULE\n", False, True),
+    (b'UPDATE "model file.pkl"\n', False, False),
 ])
 def test_shutdown_requires_approval_and_verified_flatness(tmp_path, monkeypatch, reply, changed, resume):
     monkeypatch.chdir(tmp_path)
@@ -61,7 +62,13 @@ def test_shutdown_requires_approval_and_verified_flatness(tmp_path, monkeypatch,
                 if changed:
                     orders[0]["left"] = "0.5"
                 client.sendall(reply)
-                assert not control.step(runner)
+                queued = []
+                assert not control.step(runner, queued.append)
+                if reply.startswith(b"UPDATE "):
+                    assert queued == [Path("model file.pkl")]
+                    assert next(lines).startswith("DONE Model update queued")
+                    assert not calls and not control.paused
+                    return
                 if reply == b"NO\n" or changed:
                     assert not calls
                     assert not control.paused

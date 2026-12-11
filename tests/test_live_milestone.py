@@ -10,6 +10,7 @@ from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor
 
 class Venue:
     equity = None
+    spot = Decimal(5000)
     confirmed = False
     lose_response = False
 
@@ -18,6 +19,9 @@ class Venue:
 
     def flat_equity(self):
         return self.equity
+
+    def available_spot(self):
+        return self.spot
 
     def submit_transfer(self, transfer):
         self.sent.append(transfer)
@@ -135,4 +139,52 @@ def test_exact_available_base_does_not_request_shutdown(milestone):
     controller = restart()
     assert controller.check_liquidation_refill(Decimal(1000))
     assert not controller.paused
+    assert not venue.sent
+
+
+def test_confirmed_refill_persists_pool_debit_once_and_preserves_target(milestone):
+    restart, venue, env, original = milestone
+    MilestoneStore(env).save(MilestoneState(Decimal(1620), Decimal(6480), Decimal(12960), stage=1))
+    controller = restart()
+    controller.observe_liquidation(86300)
+    controller = restart()
+    assert controller.paused
+    venue.equity = Decimal(0)
+    controller.advance(locally_flat=True, now=86399)
+    controller.advance(locally_flat=False, now=86400)
+    assert not venue.sent
+    venue.lose_response = True
+    with pytest.raises(TimeoutError):
+        controller.advance(locally_flat=True, now=86400)
+    transfer, = venue.sent
+    assert transfer.to_pool == Decimal(-1620)
+    controller = restart()
+    assert controller.state.pool == Decimal(6480)
+    controller.advance(locally_flat=True, now=86401)
+    assert controller.paused
+    venue.equity = transfer.base
+    venue.confirmed = True
+    controller.advance(locally_flat=True, now=86402)
+    controller = restart()
+    controller.observe_liquidation(86300)
+    assert not controller.paused
+    assert controller.state == MilestoneState(
+        Decimal(1620), Decimal(4860), Decimal(12960), stage=1, last_refilled_at=86300,
+    )
+    assert venue.sent == [transfer]
+    assert env.read_bytes().startswith(original + b"\r\n")
+    controller.observe_close(Decimal(6480))
+    assert not controller.paused  # The old pool would have triggered the milestone here.
+    controller.observe_close(Decimal(8100))
+    assert controller.paused
+
+
+def test_due_liquidation_refill_with_insufficient_spot_requests_shutdown(milestone):
+    restart, venue, _, _ = milestone
+    controller = restart()
+    controller.observe_liquidation(86300)
+    venue.equity = Decimal(0)
+    venue.spot = Decimal(999)
+    controller.advance(locally_flat=True, now=86400)
+    assert restart().shutdown_ready(locally_flat=True)
     assert not venue.sent

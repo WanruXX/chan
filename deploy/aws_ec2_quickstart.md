@@ -96,33 +96,16 @@ sudo journalctl -u chan-live-trader -f
 
 ### Running the static-cell policy
 
-The service uses the static-cell loader. Gate execution currently requires
-a compatible V1 bundle; V2 is offline-only.
+On a fresh instance, use the installed service unit; no migration drop-in or
+V1 model is needed. The default model is V2, which is currently offline-only.
+**Do not start the production service until live V2 support is enabled.**
 
-Deploy the static-cell code and its Jiushu submodule, and place the trusted
-policy at `/opt/chan/chan/models/ETH_policy_v1.pkl`, readable by the service
-user. For production, set `GATE_API_KEY` and `GATE_API_SECRET` in
+Deploy Chan and its Jiushu submodule. Before enabling live trading, set
+`GATE_API_KEY` and `GATE_API_SECRET` in
 `/opt/chan/.env` and restrict access to that file. Use a dedicated
 account in standard Hedge mode (not One-Way or Hedge Split), with no existing
 ETH_USDT positions or open orders on either side.
 Stop any other process trading that contract on the same account.
-
-On an existing installation, update the drop-in with `sudo systemctl edit
-chan-live-trader`. Older overrides replace `ExecStart`, so make sure it
-includes the shutdown socket:
-
-```ini
-[Unit]
-RefuseManualStop=yes
-
-[Service]
-RuntimeDirectory=chan-live-trader
-RuntimeDirectoryMode=0700
-ExecStart=
-ExecStart=/opt/chan/.venv/bin/python /opt/chan/main.py --static-cell-live --shutdown-socket /run/chan-live-trader/shutdown.sock
-Restart=no
-OOMScoreAdjust=-250
-```
 
 `OOMScoreAdjust=-250` makes Chan less likely to be selected by the kernel's
 OOM killer; it does not reserve memory or prevent an OOM kill. Chan checks
@@ -133,9 +116,8 @@ history; it cannot free the model's baseline memory or replace RAM headroom.
 After starting the service, verify the setting with
 `cat /proc/$(systemctl show -p MainPID --value chan-live-trader)/oom_score_adj`.
 
-`--static-cell-live` **trades real funds**. For the first upgrade, confirm
-Gate is flat with no open ETH_USDT orders and stop the old service before
-enabling this guard. Then reload and start; don't use `restart`:
+Once live V2 is enabled and Gate confirms the account is flat with no open
+ETH_USDT orders, reload and start the service. This **trades real funds**:
 
 ```bash
 sudo systemctl daemon-reload

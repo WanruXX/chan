@@ -138,6 +138,7 @@ celerybeat.pid
 
 # Environments
 .env
+/chan-runtime.yaml
 .envrc
 .venv
 env/
