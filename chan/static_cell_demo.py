@@ -44,7 +44,13 @@ POLL_SECONDS = 1
 MEMORY_CHECK_SECONDS = 30
 MEMORY_HEADROOM_KIB = 512 * 1024
 REPEAT_LOG_SECONDS = 5 * SEC_IN_MIN
+UTC_DAY_SECONDS = 24 * 60 * SEC_IN_MIN
+LIQUIDATION_CHECK_UTC_SECOND = UTC_DAY_SECONDS - 5 * SEC_IN_MIN + 30
+LIQUIDATION_RETRY_SECONDS = 5 * SEC_IN_MIN
+LIQUIDATION_CANCEL_RETRY_SECONDS = 5
+LIQUIDATION_LOOKUP_BALANCE = Decimal(50)
 MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.75")
+ENTRY_REJECTION_LABELS = {"FUTURES_BALANCE_NOT_ENOUGH", "SIZE_TOO_SMALL", "SIZE_TOO_LARGE"}
 SLOT_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError, IndexError)
 
 
@@ -77,6 +83,7 @@ class _Slot:
     emergency: _Lot | None = None
     last_issue_log: dict[str, float] = field(default_factory=dict)
     entry_lookup_missing: bool = False
+    liquidation_cancel_retry_at: float = 0.
 
     def should_log_issue(self, issue: str) -> bool:
         now = time.monotonic()
@@ -156,20 +163,138 @@ class StaticCellExecutor:
         self.milestone = milestone
         self._milestone_check_failed = False
         self._milestone_error_log = 0.
+        self._next_daily_liquidation_check = 0
+        if milestone is not None:
+            now = int(time.time())
+            self._next_daily_liquidation_check = now - now % UTC_DAY_SECONDS + LIQUIDATION_CHECK_UTC_SECOND
+            if self._next_daily_liquidation_check <= now:
+                self._next_daily_liquidation_check += UTC_DAY_SECONDS
+        self._liquidation_retry_at = 0.
+        self._liquidation_check_failed = False
+        self._low_post_close_balance = False
+        self._low_live_equity = False
         self._shutdown_requested = False
 
     def poll(self):
+        self._check_liquidation()
         self._manage_exits(poll=True)
-        if self.milestone is not None and not (self.scheduled_stop or self._shutdown_requested):
+        if self.milestone is not None and not (
+            self.scheduled_stop or self._shutdown_requested or self._liquidation_check_failed
+        ):
             try:
+                if self.milestone.state.liquidation_reconcile_required:
+                    self._reconcile_liquidated_orders()
                 if self.milestone.shutdown_ready(locally_flat=not self.signals):
                     self.logger.error("self_shutdown reason=%s", self.milestone.state.shutdown_reason)
                     return True
+                refilling = self.milestone.state.liquidation_at is not None
                 self.milestone.advance(locally_flat=not self.signals,
                                        exposure_reconciled=self._reconcile_funding_exposure)
+                if refilling and self.milestone.state.liquidation_at is None:
+                    self._low_post_close_balance = self._low_live_equity = False
             except (OSError, *SLOT_ERRORS):
                 self._log_milestone_error()
         return False
+
+    def _check_liquidation(self):
+        milestone = self.milestone
+        if (milestone is None or milestone.state.liquidation_since is None
+                or milestone.state.shutdown_reason is not None or milestone.state.liquidation_at is not None):
+            return
+        now = int(time.time())
+        daily_due = now >= self._next_daily_liquidation_check
+        if daily_due:
+            self._next_daily_liquidation_check = now - now % UTC_DAY_SECONDS + UTC_DAY_SECONDS + LIQUIDATION_CHECK_UTC_SECOND
+        if not (self._liquidation_check_failed or (daily_due and (self._low_post_close_balance or self._low_live_equity))):
+            return
+        monotonic_now = time.monotonic()
+        if monotonic_now < self._liquidation_retry_at:
+            return
+        try:
+            milestone.check_gate_liquidation(locally_flat=not self.signals)
+        except (OSError, *SLOT_ERRORS):
+            self._liquidation_check_failed = True
+            self._liquidation_retry_at = monotonic_now + LIQUIDATION_RETRY_SECONDS
+            self._log_milestone_error()
+        else:
+            self._liquidation_check_failed = False
+
+    def _reconcile_liquidated_orders(self):
+        milestone = self.milestone
+        assert milestone is not None
+        tracked = {"dual_long": Decimal(0), "dual_short": Decimal(0)}
+        terminal = []
+        surviving = []
+        unresolved = set()
+        for timestamp, signal in tuple(self.signals.items()):
+            for slot in signal.slots:
+                if slot.archived:
+                    continue
+                if slot.entry["status"] == "open" or slot.entry_lookup_missing:
+                    slot.entry = self._refresh(slot.entry)
+                    slot.entry_lookup_missing = False
+                if slot.entry["status"] == "open":
+                    now = time.monotonic()
+                    if now >= slot.liquidation_cancel_retry_at:
+                        slot.liquidation_cancel_retry_at = now + LIQUIDATION_CANCEL_RETRY_SECONDS
+                        try:
+                            slot.entry = self._cancel(slot.entry)
+                        except SLOT_ERRORS:
+                            slot.entry = self._refresh(slot.entry)
+                            if slot.entry["status"] != "finished":
+                                self.logger.warning("liquidation_entry_cancel_unconfirmed order=%s; will retry",
+                                                    slot.entry["id"])
+                    if slot.entry["status"] != "finished":
+                        unresolved.add("dual_long" if Decimal(str(slot.entry["size"])) > 0 else "dual_short")
+                        continue
+                if slot.liquidation_cancel_retry_at or slot.entry.get("finish_as") == "liquidated":
+                    self.logger.info("liquidation_entry_terminal order=%s finish_as=%s",
+                                     slot.entry["id"], slot.entry.get("finish_as"))
+                self._collect_fills(slot)
+                mode = "dual_long" if Decimal(str(slot.entry["size"])) > 0 else "dual_short"
+                if slot.entry["status"] != "finished" or slot.accounted != _filled(slot.entry):
+                    unresolved.add(mode)
+                    continue
+                terminal.append((timestamp, slot, mode))
+        positions: dict[str, Decimal] = {}
+        for row in self.api.get_static_cell_positions():
+            mode, size = row["mode"], Decimal(str(row["size"]))
+            if not size.is_finite() or mode in positions or not (
+                (mode == "dual_long" and size > 0) or (mode == "dual_short" and size < 0)
+            ):
+                raise ValueError("Invalid Gate Hedge exposure during liquidation reconciliation")
+            positions[mode] = abs(size)
+        for timestamp, slot, mode in terminal:
+            for lot in ([slot.emergency] if slot.emergency is not None else slot.lots):
+                if lot.pending_exit is not None:
+                    lot.exit_order = _checked_order(self.api.get_futures_order(lot.pending_exit),
+                                                    size=-lot.size if mode == "dual_long" else lot.size)
+                    lot.pending_exit = None
+                if lot.exit_order is not None:
+                    if lot.exit_order["status"] == "open":
+                        lot.exit_order = self._refresh(lot.exit_order)
+                        if mode not in positions and lot.exit_order["status"] == "open":
+                            lot.exit_order = self._cancel(lot.exit_order)
+                    self._report_exit(slot, lot)
+                tracked[mode] += lot.size - (_filled(lot.exit_order) if lot.exit_order else Decimal(0))
+            if mode in positions:
+                surviving.append((timestamp, slot, mode))
+            else:
+                self._archive_finished(timestamp, slot, liquidation_order_id=milestone.state.liquidation_order_id)
+        eligible = set()
+        for timestamp, slot, mode in surviving:
+            if mode not in unresolved and tracked[mode] == positions[mode]:
+                eligible.add((timestamp, slot.index))
+            elif slot.should_log_issue("liquidation_position_unreconciled"):
+                self.logger.error("liquidation_position_unreconciled mode=%s gate_size=%s tracked_size=%s; "
+                                  "operator review required", mode, positions[mode], tracked[mode])
+        if eligible:
+            self._manage_exits(poll=True, liquidation_slots=eligible)
+        for timestamp, signal in tuple(self.signals.items()):
+            if all(slot.archived for slot in signal.slots):
+                del self.signals[timestamp]
+        if not self.signals and milestone.venue.flat_equity() is not None:
+            milestone.finish_liquidation_reconciliation()
 
     def request_shutdown(self):
         self._shutdown_requested = True
@@ -228,6 +353,13 @@ class StaticCellExecutor:
             try:
                 account = self.api.get_futures_account()
                 equity = self._equity(account)
+                if equity.is_finite():
+                    self._low_live_equity = equity < LIQUIDATION_LOOKUP_BALANCE
+                if equity.is_finite() and equity <= 0 and self.milestone.state.liquidation_since is not None:
+                    if not self._milestone_check_failed and not self.milestone.paused:
+                        self.logger.warning("Nonpositive futures equity; awaiting Gate liquidation confirmation")
+                    self._milestone_check_failed = True
+                    return
                 if not equity.is_finite() or equity <= 0:
                     self.milestone.observe_close(equity)
             except (OSError, *SLOT_ERRORS):
@@ -235,7 +367,7 @@ class StaticCellExecutor:
                 self._log_milestone_error()
             else:
                 self._milestone_check_failed = False
-                if not self.milestone.paused:
+                if not (self.milestone.paused or self._liquidation_check_failed):
                     if post is not None:
                         post()
                     try:
@@ -298,10 +430,12 @@ class StaticCellExecutor:
             self.logger.warning("entry_fill_details_incomplete order=%s confirmed_size=%s accounted_size=%s",
                                 slot.entry["id"], confirmed, slot.accounted)
 
-    def _manage_exits(self, *, poll: bool = False):
+    def _manage_exits(self, *, poll: bool = False, liquidation_slots: set[tuple[int, int]] | None = None):
+        if liquidation_slots is None and self.milestone is not None and self.milestone.state.liquidation_at is not None:
+            return  # Reconcile terminal order records instead of trying to exit a liquidated position.
         for timestamp, signal in tuple(self.signals.items()):
             for slot in signal.slots:
-                if slot.archived:
+                if slot.archived or (liquidation_slots is not None and (timestamp, slot.index) not in liquidation_slots):
                     continue
                 if slot.forced_exit_reason is None and time.monotonic() >= slot.hold_deadline:
                     slot.forced_exit_reason = "max_hold_len"
@@ -330,7 +464,7 @@ class StaticCellExecutor:
                         )) for lot in lots)):
                     try:
                         self._archive_finished(timestamp, slot)
-                    except (OSError, KeyError, TypeError, ValueError):
+                    except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
                         if slot.should_log_issue("position_archive_failed"):
                             self.logger.exception("position_archive_failed entry=%s slot=%s", slot.entry["id"],
                                                   slot.index)
@@ -501,18 +635,26 @@ class StaticCellExecutor:
         if order["status"] == "finished" and not any(item["order"]["id"] == order["id"] for item in slot.exits):
             slot.exits.append({"reason": lot.exit_reason, "order": order.copy()})
 
-    def _archive_finished(self, timestamp: int, slot: _Slot):
+    def _archive_finished(self, timestamp: int, slot: _Slot, *, liquidation_order_id: str | None = None):
         balance = None
         if slot.accounted:
             try:
                 account = self.api.get_futures_account()
                 balance = account[self.api.cfg.gate_account_balance_field]
+                if self.milestone is not None and liquidation_order_id is None:
+                    amount = Decimal(str(balance))
+                    if not amount.is_finite():
+                        raise ValueError("Invalid post-close futures balance")
+                    self._low_post_close_balance = amount < LIQUIDATION_LOOKUP_BALANCE
             except RequestException as exc:
                 self.logger.warning("Post-close balance unavailable for entry %s: %s", slot.entry["id"], exc)
-            self.logger.info("position_closed entry=%s slot=%s account_balance=%s", slot.entry["id"], slot.index, balance)
+            self.logger.info("position_closed entry=%s slot=%s account_balance=%s liquidation_order=%s",
+                             slot.entry["id"], slot.index, balance, liquidation_order_id)
         if self.archive_path is not None:
             record = {"signal_timestamp": timestamp, "slot": slot.index, "entry": slot.entry,
                       "entry_trades": slot.entry_trades, "exits": slot.exits, "account_balance": balance}
+            if liquidation_order_id is not None:
+                record["account_liquidation_order_id"] = liquidation_order_id
             with self.archive_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(record, default=str) + "\n")
         slot.archived = True
@@ -551,6 +693,10 @@ class StaticCellExecutor:
                 if label in ("ORDER_POC_IMMEDIATE", "POC_FILL_IMMEDIATELY"):
                     self.logger.info("Gate.io rejected marketable post-only order %s label=%s", text, label)
                     return None
+                if not reduce_only and isinstance(label, str) and label in ENTRY_REJECTION_LABELS:
+                    self.logger.warning("entry_rejected client_id=%s label=%s size=%s price=%s; not retried",
+                                        text, label, size, price)
+                    return None
             raise
         return _checked_order(order, size=size)
 
@@ -567,7 +713,7 @@ class StaticCellExecutor:
         return balance
 
     def enter(self, timestamp: int, plan: dict):
-        if (self.model_update_paused or self._milestone_check_failed
+        if (self.model_update_paused or self._milestone_check_failed or self._liquidation_check_failed
                 or (self.milestone is not None and self.milestone.paused)):
             return
         long = bool(plan["is_long"][0])
@@ -578,6 +724,10 @@ class StaticCellExecutor:
         minimum = Decimal(str(spec["order_size_min"]))
         maximum = Decimal(str(spec["order_size_max"]))
         multiplier = Decimal(str(spec["quanto_multiplier"]))
+        if not minimum.is_finite() or not maximum.is_finite() or not 0 < minimum <= maximum:
+            raise ValueError("Invalid Gate.io contract size limits")
+        # Gate exposes decimal support and the minimum, but no separate size increment.
+        size_precision = minimum.normalize() if spec.get("enable_decimal") is True and minimum < 1 else Decimal(1)
         account = self.api.get_futures_account()
         _require_hedge_mode(account)
         equity = self._equity(account)
@@ -601,8 +751,11 @@ class StaticCellExecutor:
         for index in active:
             margin = min(base, equity) * Decimal(str(margin_coefficient(plan, index)))
             price = self._round_price(float(plan["entry_price"][0, index]), buy=long)
+            if not price.is_finite() or price <= 0:
+                self.logger.warning("Skipping slot %d: order price is not positive and finite", index)
+                continue
             margin_per_contract = price * multiplier / leverage
-            size = (margin / margin_per_contract).to_integral_value(rounding=ROUND_FLOOR)
+            size = (margin / margin_per_contract).quantize(size_precision, rounding=ROUND_FLOOR)
             if not minimum <= size <= maximum or margin > available:
                 self.logger.info("Skipping slot %d: order size or account limit", index)
                 continue
@@ -796,9 +949,15 @@ def _start_live_milestone(api, logger, initial: MilestoneState, env_path: Path) 
             raise RuntimeError("Initial flat futures balance must equal CHAN_V2_INITIAL_BASE_USDT")
         if venue.available_spot() < initial.pool:
             raise RuntimeError("Initial available spot USDT is below CHAN_V2_INITIAL_POOL_USDT")
-        store.save(initial)
+    if state.liquidation_since is not None:
+        if state.liquidation_reconcile_required:
+            raise RuntimeError("Restart interrupted liquidation order reconciliation; operator review required")
+        if equity < LIQUIDATION_LOOKUP_BALANCE:
+            milestone.check_gate_liquidation(locally_flat=True)
     if equity <= 0 and not milestone.paused:
         raise RuntimeError("Cannot resume live V2 with zero futures equity; reconcile funding before restarting")
+    milestone.start_liquidation_monitor(int(time.time()))
+    state = milestone.state
     logger.info("Live V2 funding checkpoint stage=%s base=%s pool=%s target=%s paused=%s",
                 state.stage, state.base, state.pool, state.target, milestone.paused)
     return milestone
@@ -895,7 +1054,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                     stream = replacement
                     model = runner.model
             if heartbeat is not None:
-                needs_review = milestone is not None and milestone.paused
+                needs_review = (runner._liquidation_check_failed or runner._milestone_check_failed
+                                or (milestone is not None and milestone.paused))
                 heartbeat.step(time.monotonic(), ready=not needs_review and int(time.time()) - end < 120)
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
     except KeyboardInterrupt:

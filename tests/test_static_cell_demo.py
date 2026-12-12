@@ -19,6 +19,43 @@ from chan import static_cell_demo
 from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor, _load_history
 
 
+@pytest.mark.parametrize("label", ["FUTURES_BALANCE_NOT_ENOUGH", "SIZE_TOO_SMALL", "SIZE_TOO_LARGE", None])
+def test_entry_rejection_does_not_reserve_margin_or_retry(label, caplog):
+    submissions = []
+
+    def submit(size, price, text, *, reduce_only):
+        assert not reduce_only
+        submissions.append((size, text))
+        if len(submissions) == 1:
+            if label is None:
+                raise Timeout("submission outcome unknown")
+            response = Response()
+            response.status_code = 400
+            response._content = json.dumps({"label": label}).encode()
+            raise HTTPError(response=response)
+        return dict(id=2, size=str(size), status="open", left=str(size))
+
+    api = SimpleNamespace(
+        cfg=static_cell_demo.Config(gate_leverage=1),
+        _get_contract_spec=lambda: dict(order_size_min="1", order_size_max="100",
+                                        order_price_round="1", quanto_multiplier="1"),
+        get_futures_account=lambda: dict(total="1000", available="1000", unrealised_pnl="0", position_mode="dual"),
+        submit_static_cell_order=submit,
+    )
+    runner = StaticCellExecutor(api, None, logging.getLogger(__name__), live=True)
+    plan = dict(is_long=torch.tensor([True]), active=torch.tensor([[True, True]]),
+                entry_price=torch.tensor([[100., 100.]]), **_sizing(.6, .6))
+    if label is None:
+        with pytest.raises(Timeout, match="submission outcome unknown"):
+            runner.enter(60, plan)
+        assert len(submissions) == 1
+    else:
+        runner.enter(60, plan)
+        assert len(submissions) == 2 and submissions[0][1] != submissions[1][1]
+        assert [slot.index for slot in runner.signals[60].slots] == [1]
+        assert f"label={label}" in caplog.text
+
+
 @pytest.mark.parametrize("long_size,short_size", [("1", "0"), ("0", "-1")])
 def test_static_cell_startup_selects_credentials_and_refuses_existing_positions(
     monkeypatch, tmp_path, long_size, short_size,
@@ -733,14 +770,14 @@ def test_static_cell_rejects_nonstandard_hedge_modes(mode):
         static_cell_demo._require_hedge_mode({"position_mode": mode, "in_dual_mode": True})
 
 
-def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
+def test_live_fractional_entry_and_fills_are_all_quoted_and_reconciled(monkeypatch):
     from chan.config.settings import Config
     from chan.gateio_api import GateIoFuturesRestApi
 
-    api = GateIoFuturesRestApi(Config(gate_host=DEMO_HOST, gate_leverage=1), api_key="unused",
+    api = GateIoFuturesRestApi(Config(gate_leverage=1), api_key="unused",
                                api_secret="unused", decimal_sizes=True)
     spec = dict(order_price_round="0.01", order_size_min="0.1",
-                order_size_max="100", quanto_multiplier="1")
+                order_size_max="100", quanto_multiplier="1", enable_decimal=True)
     orders = []
 
     def response(data):
@@ -757,11 +794,11 @@ def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
     def request(method, url, *, headers, params, data, timeout):
         assert headers["X-Gate-Size-Decimal"] == "1"
         if url.endswith("/accounts"):
-            return response(dict(total="1000", available="1000", position_mode="dual"))
+            return response(dict(total="1000", available="1000", unrealised_pnl="0", position_mode="dual"))
         if url.endswith("/my_trades"):
             assert params["order"] == 1
             return response([
-                dict(id="a", size="46.6", create_time=121, price="10"),
+                dict(id="a", size="0.2", create_time=121, price="10"),
                 dict(id="b", size="0.4", create_time=121, price="10"),
             ])
         assert method == "POST" and url.endswith("/orders")
@@ -775,18 +812,20 @@ def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
     policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled, **kwargs: {
         "post_exit": filled, "exit_price": close + 1,
     })
-    runner = StaticCellExecutor(api, policy, logging.getLogger(__name__))
-    runner.enter(60, {
+    runner = StaticCellExecutor(api, policy, logging.getLogger(__name__), live=True)
+    plan = {
         "is_long": torch.tensor([True]),
         "active": torch.tensor([[True]]),
         "entry_price": torch.tensor([[10.]]),
-        **_sizing(.4765625),
-    })
+    }
+    runner.enter(0, {**plan, **_sizing(.0009)})
+    assert not orders
+    runner.enter(60, {**plan, **_sizing(.0065625)})
     runner.poll()
     runner.poll()  # The same entry fills must not be counted twice.
     runner.on_bar(120, 10, crossed=False)
     assert [(order["size"], order["reduce_only"]) for order in orders] == [
-        ("47", False), ("-46.6", True), ("-0.4", True),
+        ("0.6", False), ("-0.2", True), ("-0.4", True),
     ]
     assert not runner.signals
 

@@ -69,8 +69,21 @@ specified by the historical policy.
 Production requires `CHAN_V2_ENABLE_LIVE=1` and a dedicated, flat USDT futures
 account. It resumes the saved funding checkpoint and automatically handles
 milestone transfers, but does not restore open orders or positions after a
-crash or automatically refill after liquidation. Nonpositive marked equity
-outside an existing funding pause stops new entries and persists the need for review.
+crash. Chan checks signed Gate ETH_USDT liquidation history at 23:55:30 UTC
+only if the last post-close futures balance or live marked equity is below
+50 USDT. On restart, Chan checks only if the flat balance is below 50 USDT.
+An order closure or low balance alone never authorizes a refill.
+After a confirmed liquidation, Chan refills exactly the current stage base
+no earlier than the next UTC day, and only after all USDT futures orders and
+positions are gone, tracked orders are reconciled, and both spot and the virtual
+pool can fund it. Chan cancels pending entries and continues normal exits for
+surviving Hedge exposure that matches its tracked quantities. A positive
+residual stays in futures: Chan transfers the full base, not the difference.
+Unmatched exposure or unresolved funding keeps new entries blocked.
+Chan skips entries that cannot meet Gate's minimum size. A definite Gate
+size or insufficient-futures-balance rejection skips that slot without
+reserving margin or retrying it. An unconfirmed submission is not treated as a
+rejection.
 See the [EC2 launch and recovery instructions](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy).
 
 ## Gate.io testnet (V2)
@@ -87,8 +100,8 @@ The runner fetches ten days of completed one-minute candles in pages,
 maintains independent k1 and k5 state, and then
 targets a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. The runner
-requests full-precision Gate.io contract sizes and tracks fractional fills
-without rounding, even for whole-contract entries. On each lot's exit deadline
+requests decimal Gate.io contract sizes and tracks fractional fills without
+rounding. On each lot's exit deadline
 (native k1 t3 or the assigned k5 cross), it cancels remaining maker exits before
 sending reduce-only IOC orders for the slot's remaining quantity. If Gate
 rejects a post-only take-profit because it would fill immediately, the runner
@@ -116,7 +129,10 @@ any new slot that would put the combined entry margin of pending orders and
 filled-but-not-closed contracts above 75% of account equity, summing both sides
 without netting. Each slot reserves its V2 sleeve allocation against the
 lesser of current futures equity and the testnet starting equity; contract
-size is rounded down. Confirmed
+size is rounded down using the decimal precision of the reported minimum size
+for decimal-enabled contracts (tenths of a contract for ETH_USDT), or to whole
+contracts otherwise. Orders below Gate's minimum are skipped, not rounded up.
+Confirmed
 cancellations and exit fills free capacity; resting exit orders do not count
 as additional exposure. Existing slots are not resized.
 

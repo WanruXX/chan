@@ -132,9 +132,29 @@ The heartbeat stays quiet while funding is unresolved so prolonged pauses alert.
 After a crash, check Gate directly. Cancel resting orders, close both Hedge
 legs, and check any unresolved funding transfer before restarting. Keep the
 saved checkpoint; Chan continues toward the same target using the realized
-futures balance rather than resetting to the initial balance. After suspected
-liquidation, do not restart or top up until you have reconciled the exchange
-and virtual pool: this launch does not automate liquidation recovery.
+futures balance rather than resetting to the initial balance.
+
+Chan checks signed Gate liquidation history for ETH_USDT at 23:55:30 UTC if
+the last post-close futures balance is below 50 USDT. Live marked equity below
+50 USDT also enables the daily check, even if no order close was observed.
+On restart, the check runs only if the flat balance is below 50 USDT. Events
+from before the first monitored launch are not eligible for automatic recovery. If Gate
+confirms a liquidation, Chan suspends new entries, cancels remaining entries,
+and keeps normal exit management for reconciled surviving Hedge legs. Once
+the entire USDT futures account is flat with a nonnegative balance, Chan can
+transfer the full current stage base from spot, no earlier than the next UTC
+day. Any positive residual stays in futures. Both the
+physical spot balance and virtual pool must cover the full amount. The stage
+and target do not change. If the history lookup fails during trading, Chan
+withholds new entries while retrying every five minutes. Nonpositive equity
+without a confirmed liquidation also blocks entries, but does not trigger a transfer.
+
+If Chan reports `liquidation_requires_operator_review` or stops before finishing
+tracked-order reconciliation, check the Gate history,
+remaining orders and both Hedge legs, futures balance, and any pending transfer
+against the saved checkpoint. Unmatched or remaining exposure blocks the refill.
+Do not send funds or clear the saved checkpoint
+without reconciling it first.
 
 #### Healthchecks.io heartbeat
 

@@ -27,6 +27,7 @@ class Transfer:
     spot_before: Decimal | None = None
     tx_id: str | None = None
     with_exposure: bool = False
+    futures_before: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,9 @@ class MilestoneState:
     liquidation_at: int | None = None
     last_refilled_at: int | None = None
     milestone_equity: Decimal | None = None
+    liquidation_since: int | None = None
+    liquidation_order_id: str | None = None
+    liquidation_reconcile_required: bool = False
 
     @classmethod
     def initial(cls, base: Decimal):
@@ -70,6 +74,7 @@ class MilestoneStore:
                 transfer["id"], *(Decimal(transfer[k]) for k in ("to_pool", "base", "pool", "target")),
                 spot_before=None if spot_before is None else Decimal(spot_before), tx_id=transfer.get("tx_id"),
                 with_exposure=transfer.get("with_exposure", False),
+                futures_before=Decimal(transfer.get("futures_before", "0")),
             )
         if row.get("milestone_equity") is not None:
             row["milestone_equity"] = Decimal(row["milestone_equity"])
@@ -115,6 +120,9 @@ class MilestoneStore:
 
 
 class MilestoneVenue(Protocol):
+    def liquidations_since(self, since: int) -> list[tuple[int, str]]:
+        ...
+
     def exposure_matches(self, orders: dict[str, Decimal], positions: dict[str, Decimal]) -> bool:
         ...
 
@@ -187,7 +195,8 @@ class LiveMilestone:
             self.logger.info("milestone_hit stage=%s equity=%s pool=%s target=%s",
                              self.state.stage, marked_equity, self.state.pool, self.state.target)
 
-    def observe_liquidation(self, confirmed_at: int) -> None:
+    def observe_liquidation(self, confirmed_at: int, *, order_id: str | None = None,
+                            reconcile_required: bool = False) -> None:
         """Persist a confirmed exchange liquidation time in Unix seconds."""
         if confirmed_at <= 0:
             raise ValueError("Invalid liquidation timestamp")
@@ -197,12 +206,41 @@ class LiveMilestone:
             return
         if self.state.transfer is not None or self.state.liquidation_at is not None:
             raise RuntimeError("Reconcile pending funding before recording another liquidation")
-        self._checkpoint(replace(self.state, draining=True, liquidation_at=confirmed_at, milestone_equity=None))
-        self.logger.warning("liquidation_refill_pending stage=%s liquidation_at=%s", self.state.stage, confirmed_at)
+        self._checkpoint(replace(self.state, draining=True, liquidation_at=confirmed_at, milestone_equity=None,
+                                 liquidation_order_id=order_id, liquidation_reconcile_required=reconcile_required))
+        self.logger.warning("liquidation_refill_pending stage=%s order=%s liquidation_at=%s",
+                            self.state.stage, order_id, confirmed_at)
+
+    def start_liquidation_monitor(self, now: int) -> None:
+        if self.state.liquidation_since is None:
+            self._checkpoint(replace(self.state, liquidation_since=now))
+
+    def check_gate_liquidation(self, *, locally_flat: bool) -> None:
+        state = self.state
+        since = state.liquidation_since
+        if since is None or state.shutdown_reason is not None or state.liquidation_at is not None:
+            return
+        new = [event for event in self.venue.liquidations_since(since)
+               if event[0] >= since and event[1] != state.liquidation_order_id
+               and (state.last_refilled_at is None or event[0] > state.last_refilled_at)]
+        if not new:
+            return
+        confirmed_at, order_id = max(new)
+        if state.transfer is not None:
+            self._checkpoint(replace(state, shutdown_reason="liquidation_requires_operator_review",
+                                     liquidation_order_id=order_id))
+            self.logger.error("liquidation_requires_operator_review order=%s time=%s; pending transfer",
+                              order_id, confirmed_at)
+            return
+        self.observe_liquidation(confirmed_at, order_id=order_id, reconcile_required=not locally_flat)
+
+    def finish_liquidation_reconciliation(self) -> None:
+        if self.state.liquidation_reconcile_required:
+            self._checkpoint(replace(self.state, liquidation_reconcile_required=False))
 
     def advance(self, *, locally_flat: bool, now: int | None = None,
                 exposure_reconciled: Callable[[], bool] | None = None) -> None:
-        if (self._checkpoint_failed or self.state.shutdown_reason is not None
+        if (self._checkpoint_failed or self.state.shutdown_reason is not None or self.state.liquidation_reconcile_required
                 or not self.state.draining):
             return
         transfer = self.state.transfer
@@ -220,13 +258,14 @@ class LiveMilestone:
                 equity = self.venue.flat_equity()
                 if equity is None:
                     return
-                if not equity.is_finite() or equity != 0:
-                    raise RuntimeError("Refill requires a confirmed zero futures balance after liquidation")
+                if not equity.is_finite() or equity < 0:
+                    raise RuntimeError("Refill requires a confirmed nonnegative flat futures balance")
                 spot_before = self.venue.available_spot()
                 if not self.check_liquidation_refill(spot_before):
                     return
                 base = self.state.base
-                transfer = Transfer(uuid4().hex, -base, base, self.state.pool - base, self.state.target, spot_before)
+                transfer = Transfer(uuid4().hex, -base, base, self.state.pool - base, self.state.target, spot_before,
+                                    futures_before=equity)
             else:
                 equity = self.state.milestone_equity
                 if equity is None:
@@ -251,12 +290,18 @@ class LiveMilestone:
         if with_exposure:
             if exposure_reconciled is None or not exposure_reconciled():
                 return
-        elif self.venue.flat_equity() != transfer.base:
+        elif self.venue.flat_equity() != transfer.futures_before + transfer.base:
             raise RuntimeError("Confirmed funding transfer does not match the flat futures reset balance")
+        # Ignore delayed records from the depleted account, including other orders in the same event.
+        since = self.state.liquidation_since
+        if liquidation is not None and since is not None:
+            since = int(time()) if now is None else now
         self._checkpoint(MilestoneState(
             transfer.base, transfer.pool, transfer.target,
             stage=self.state.stage + (liquidation is None),
             last_refilled_at=liquidation if liquidation is not None else self.state.last_refilled_at,
+            liquidation_since=since,
+            liquidation_order_id=self.state.liquidation_order_id,
         ))
         event = "milestone_reset" if liquidation is None else "liquidation_refill"
         self.logger.info("%s_confirmed stage=%s base=%s pool=%s target=%s",

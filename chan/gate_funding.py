@@ -2,6 +2,7 @@
 
 import re
 from decimal import Decimal
+from time import time
 
 from requests import HTTPError
 from requests.exceptions import JSONDecodeError
@@ -52,10 +53,35 @@ class GateFundingVenue:
             raise ValueError("Gate returned the wrong spot currency")
         return _decimal(rows[0]["available"])
 
+    def liquidations_since(self, since: int) -> list[tuple[int, str]]:
+        limit, until = 100, int(time())
+        events: dict[str, int] = {}
+        for offset in range(0, 1000, limit):
+            rows = self.api._private_request(
+                "GET", "/futures/usdt/liquidates",
+                params={"contract": self.api.cfg.gate_contract, "from": since, "to": until,
+                        "limit": limit, "offset": offset},
+            )
+            if not isinstance(rows, list) or len(rows) > limit:
+                raise ValueError("Invalid Gate liquidation history response")
+            for row in rows:
+                timestamp, order_id = row["time"], str(row["order_id"])
+                if (row["contract"] != self.api.cfg.gate_contract or type(timestamp) is not int
+                        or not since <= timestamp <= until or not re.fullmatch(r"[1-9][0-9]*", order_id)
+                        or order_id in events):
+                    raise ValueError("Invalid or repeated Gate liquidation record")
+                events[order_id] = timestamp
+            if len(rows) < limit:
+                return [(timestamp, order_id) for order_id, timestamp in events.items()]
+        raise ValueError("Cannot verify complete Gate liquidation history")
+
     def flat_equity(self) -> Decimal | None:
         if not futures_is_flat(self.api):
             return None
-        return _decimal(self.api.get_futures_account()["total"])
+        equity = Decimal(str(self.api.get_futures_account()["total"]))
+        if not equity.is_finite():
+            raise ValueError("Invalid Gate flat futures equity")
+        return equity
 
     def exposure_matches(self, orders: dict[str, Decimal], positions: dict[str, Decimal]) -> bool:
         root = "/futures/usdt"
@@ -104,7 +130,7 @@ class GateFundingVenue:
         ordered_amount = abs(transfer.to_pool)
         if not ordered_amount or transfer.spot_before is None or transfer.tx_id is not None:
             raise ValueError("Expected an unsent, nonzero transfer with a spot balance snapshot")
-        if ((not transfer.with_exposure and self.flat_equity() != transfer.base + transfer.to_pool)
+        if ((not transfer.with_exposure and self.flat_equity() != transfer.futures_before)
                 or self.available_spot() != transfer.spot_before):
             raise RuntimeError("Gate balances or exposure changed before funding submission")
         available = (_decimal(self.api.get_futures_account()["available"])
@@ -156,4 +182,4 @@ class GateFundingVenue:
     def _balances_match(self, transfer: Transfer) -> bool:
         spot = self.available_spot()
         return (transfer.spot_before is not None and spot == transfer.spot_before + transfer.to_pool
-                and (transfer.with_exposure or self.flat_equity() == transfer.base))
+                and (transfer.with_exposure or self.flat_equity() == transfer.futures_before + transfer.base))
