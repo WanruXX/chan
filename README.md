@@ -112,8 +112,13 @@ or position:
 python main.py --static-cell-demo
 ```
 
-The runner fetches ten days of completed one-minute candles in pages,
-maintains independent k1 and k5 state, and then
+Gate only serves the most recent 10,000 candles per interval. At startup and
+on model updates, the runner seeds the older k5 history with native five-minute
+candles, then uses the latest two days of one-minute candles to warm k1 and
+build the remaining k5 bars. That gives k5 ten days of history while preserving
+minute-level touch tracking in the recent window. A k5 cycle must start with
+an observed cross in that window before it can affect entries. Offline replay
+still uses its full one-minute warmup fixture. The runner then
 targets a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. The runner
 requests decimal Gate.io contract sizes and tracks fractional fills without

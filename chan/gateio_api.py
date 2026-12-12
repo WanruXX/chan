@@ -46,11 +46,11 @@ class GateIoFuturesRestApi:
         }
         self._size_headers = {"X-Gate-Size-Decimal": "1"} if decimal_sizes else {}
 
-    def get_kline_data(self, limit=None, *, start=None, end=None):
+    def get_kline_data(self, limit=None, *, start=None, end=None, interval=None):
         url = f"{self.cfg.gate_host}{self.cfg.gate_prefix}/futures/{self.cfg.gate_settle}/candlesticks"
         params = {
             "contract": self.cfg.gate_contract,
-            "interval": self.cfg.gate_kline_interval,
+            "interval": self.cfg.gate_kline_interval if interval is None else interval,
         }
         if start is None and end is None:
             params["limit"] = limit or self.cfg.gate_kline_limit

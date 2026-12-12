@@ -108,6 +108,12 @@ class StaticCellV2Stream:
         self._minutes: list[torch.Tensor] = []
         self._five_count = 0
 
+    def seed_k5(self, native_id: int, candle: torch.Tensor) -> None:
+        if self.k1.last_id is not None:
+            raise ValueError("Seed native k5 history before appending k1 candles")
+        self.k5.append(native_id, candle)
+        self._five_count += 1
+
     @torch.inference_mode()
     def append(self, native_id: int, candle: torch.Tensor, *, detect_k1=True) -> V2Bar:
         k1_cross, k1_signal = self.k1.append(native_id, candle, detect=detect_k1)

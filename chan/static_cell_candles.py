@@ -12,11 +12,11 @@ LOCAL_EDGE = 240  # The batch local builder excludes this many rows at each edge
 
 
 def decode_candles(candles, timestamp_origin: int, start: int, end: int, *,
-                   log_volume: bool = True) -> torch.Tensor:
+                   log_volume: bool = True, interval_seconds: int = 60) -> torch.Tensor:
     if (len(candles) != end - start
-            or any(int(candle["t"]) != timestamp_origin + 60 * (start + i)
+            or any(int(candle["t"]) != timestamp_origin + interval_seconds * (start + i)
                    for i, candle in enumerate(candles))):
-        raise ValueError("Replay candles must be consecutive on the original native-ID axis")
+        raise ValueError(f"{interval_seconds // 60}m candles must be consecutive on the native-ID axis")
     market = torch.tensor([
         [start + i, *(float(candle[key]) for key in ("l", "h", "o", "c")), float(candle["v"])]
         for i, candle in enumerate(candles)

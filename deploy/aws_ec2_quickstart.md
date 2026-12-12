@@ -100,18 +100,48 @@ created `/opt/chan/.venv`, resume from the `ubuntu` shell without replacing
   trap 'rmdir -- "$pip_tmp"' EXIT
   TMPDIR="$pip_tmp" /opt/chan/.venv/bin/python -m pip install \
     --no-cache-dir -r /opt/chan/requirements.txt
-) &&
-  sudo cp /opt/chan/deploy/chan-live-trader.service /etc/systemd/system/chan-live-trader.service &&
+)
+```
+
+#### Registering the service after a manual pip install
+
+If pip succeeds but `systemctl start` reports `Unit chan-live-trader.service
+not found`, the installer stopped before copying the unit. `daemon-reload`
+alone cannot install it. Run the following on EC2 after pip succeeds. If pip
+already succeeded, skip the preceding pip command and run only this block:
+
+```bash
+sudo install -m 644 /opt/chan/deploy/chan-live-trader.service /etc/systemd/system/chan-live-trader.service &&
   sudo install -m 755 /opt/chan/deploy/chan-live-trader /opt/chan/.venv/bin/chan-live-trader &&
   sudo ln -sfn /opt/chan/.venv/bin/chan-live-trader /usr/local/bin/chan-live-trader &&
-  sudo systemctl daemon-reload
+  sudo systemctl daemon-reload &&
+  systemctl show -p LoadState -p FragmentPath chan-live-trader.service
 ```
+
+Confirm the output shows `LoadState=loaded` and
+`FragmentPath=/etc/systemd/system/chan-live-trader.service`. If a source file
+is missing under `/opt/chan/deploy`, use the corresponding file from
+`~/chan-src/deploy` only if that checkout matches the deployed revision.
+These commands do not start the service. Do not rerun the installer just to
+register the unit; it can replace `/opt/chan`.
 
 Upload the trusted V2 model separately to `~/chan-models` as the service user.
 Set `CHAN_MODEL_PATH` to the absolute path of the uploaded file.
-Create or edit the runtime environment file as the service user. Keep it
-private and writable by `ubuntu` (mode `0600`), and preserve any existing
-`CHAN_V2_MILESTONE_STATE` line:
+After the installer finishes, stay logged in to the instance as `ubuntu`
+and create or edit the private runtime environment file:
+
+```bash
+umask 077
+touch /opt/chan/.env &&
+  chmod 600 /opt/chan/.env &&
+  nano /opt/chan/.env
+```
+
+`touch` does not overwrite an existing file. For a fresh install, paste the
+example below and replace the placeholders. If the file already exists,
+edit only the settings you need and leave any `CHAN_V2_MILESTONE_STATE=`
+line untouched. In Nano, press **Ctrl+O**, then **Enter** to save, and
+**Ctrl+X** to exit. Do not rerun the installer just to edit this file.
 
 ```dotenv
 GATE_API_KEY=your_live_key
@@ -135,19 +165,12 @@ first start, verify that the flat futures balance equals the configured
 base and that available spot USDT covers the configured virtual pool.
 Chan does not transfer funds on first start.
 
-`OOMScoreAdjust=-250` makes Chan less likely to be selected by the kernel's
-OOM killer; it does not reserve memory or prevent an OOM kill. Chan checks
-Linux `MemAvailable` every 30 seconds and, below 512 MiB, attempts a guarded
-history trim at most once every five minutes. It keeps at least 4,320 candles
-and skips the trim if the indicators need older anchors. Trimming only sheds
-history; it cannot free the model's baseline memory or replace RAM headroom.
-After starting the service, verify the setting with
-`cat /proc/$(systemctl show -p MainPID --value chan-live-trader)/oom_score_adj`.
-
-When ready to supervise the run, add `CHAN_V2_ENABLE_LIVE=1` to
-`/opt/chan/.env`, reload and start the service. This **trades real funds and
-automatically transfers funds at milestones**. Keep the service disabled
-at boot so a restart is always deliberate:
+With `CHAN_GATE_ENV=live`, the service refuses to start unless
+`CHAN_V2_ENABLE_LIVE=1` is set. Leaving it unset is not a dry run. When ready
+to supervise the run, add `CHAN_V2_ENABLE_LIVE=1` to `/opt/chan/.env`, then
+start the service. This **trades real funds and automatically transfers
+funds at milestones**. Keep the service disabled at boot so a restart is
+always deliberate:
 
 ```bash
 sudo systemctl daemon-reload
@@ -157,6 +180,20 @@ sudo tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 ```
 
 Re-run the `tail` command at the start of a new UTC month to follow the new file.
+
+For warmup, Chan fetches two days of one-minute candles and uses native
+five-minute candles for the older part of its ten-day k5 history. Requesting
+ten days of one-minute candles would exceed Gate's trailing 10,000-candle limit
+even with pagination.
+
+Once the service is running, verify its OOM score adjustment with
+`cat /proc/$(systemctl show -p MainPID --value chan-live-trader)/oom_score_adj`.
+`OOMScoreAdjust=-250` makes Chan less likely to be selected by the kernel's
+OOM killer; it does not reserve memory or prevent an OOM kill. Chan checks
+Linux `MemAvailable` every 30 seconds and, below 512 MiB, attempts a guarded
+history trim at most once every five minutes. It keeps at least 4,320 candles
+and skips the trim if the indicators need older anchors. Trimming only sheds
+history; it cannot free the model's baseline memory or replace RAM headroom.
 
 At a milestone Chan keeps existing entries, positions, and exits. It waits five
 seconds after the transfer attempt before comparing wallet balances. If funding

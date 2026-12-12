@@ -745,7 +745,8 @@ def test_demo_bootstrap_pages_completed_candles():
         def __init__(self):
             self.requests = []
 
-        def get_kline_data(self, *, start, end):
+        def get_kline_data(self, *, start, end, interval):
+            assert interval == "1m"
             self.requests.append((start, end))
             return [{"t": t} for t in range(start, end + 2, 60)]
 
@@ -753,6 +754,39 @@ def test_demo_bootstrap_pages_completed_candles():
     candles = _load_history(gate, 60, 60 + 4320 * 60)
     assert len(gate.requests) == 5
     assert [bar["t"] for bar in candles] == list(range(60, 60 + 4320 * 60, 60))
+
+
+def test_warm_stream_joins_native_k5_to_resampled_k1(monkeypatch):
+    from chan.static_cell_candles import TIMESTAMP_ORIGIN
+    from chan.static_cell_stream import StaticCellStream
+    from common.data_config import KCol
+
+    k1_model, k5_model = object(), object()
+    seen = {k1_model: [], k5_model: []}
+
+    def append(clock, native_id, candle, **kwargs):
+        clock.last_id = native_id
+        seen[clock.model].append((native_id, candle[KCol.VOLUME].item()))
+        return False, None
+
+    monkeypatch.setattr(StaticCellStream, "append", append)
+
+    class Gate:
+        def get_kline_data(self, *, start, end, interval):
+            step = {"1m": 60, "5m": 300}[interval]
+            assert start % step == 0
+            assert end - start < 1000 * step
+            return [dict(t=t, l=1, h=3, o=2, c=2, v=step // 60)
+                    for t in range(start, end + 1, step)]
+
+    end = TIMESTAMP_ORIGIN + 60 * 20003
+    model = SimpleNamespace(k1=k1_model, k5=k5_model)
+    stream = static_cell_demo._warm_stream(Gate(), model, static_cell_demo.Config(), end)
+    assert seen[k1_model] == [(i, 1) for i in range(17120, 20003)]
+    assert seen[k5_model] == [(i, 5) for i in range(1120, 4000)]
+    stream.append(20003, torch.ones(len(KCol)))
+    stream.append(20004, torch.ones(len(KCol)))
+    assert seen[k5_model][-1] == (4000, 5)
 
 
 def test_demo_caps_combined_margin_not_slot_count():

@@ -910,25 +910,33 @@ class StaticCellExecutor:
             del self.signals[timestamp]
 
 
-def _load_history(api, start: int, end: int) -> list[dict]:
+def _load_history(api, start: int, end: int, *, minutes: int = 1) -> list[dict]:
     candles = {}
-    for first in range(start, end, 1000 * 60):
-        last = min(first + 1000 * 60, end)
-        candles.update({bar["t"]: bar for bar in api.get_kline_data(start=first, end=last - 1)
-                        if first <= bar["t"] < last})
+    page_seconds = 1000 * minutes * 60
+    for first in range(start, end, page_seconds):
+        last = min(first + page_seconds, end)
+        page = api.get_kline_data(start=first, end=last - 1, interval=f"{minutes}m")
+        candles.update({bar["t"]: bar for bar in page if first <= bar["t"] < last})
     return [candles[timestamp] for timestamp in sorted(candles)]
 
 
 def _warm_stream(api, model, cfg, end):
-    start = (end - TIMESTAMP_ORIGIN) // 60 - 10 * DAY
     stream = StaticCellV2Stream(model, cfg)
-    stop = (end - TIMESTAMP_ORIGIN) // 60
-    for first in range(start, stop, 1000):
-        last = min(first + 1000, stop)
-        candles = _load_history(api, TIMESTAMP_ORIGIN + first * 60, TIMESTAMP_ORIGIN + last * 60)
-        market = decode_candles(candles, TIMESTAMP_ORIGIN, first, last, log_volume=False)
-        for index, candle in enumerate(market, start=first):
-            stream.append(index, candle)
+    k1_stop = (end - TIMESTAMP_ORIGIN) // 60
+    k5_stop = k1_stop // 5
+    k1_start = k5_stop * 5 - 2 * DAY
+    k5_start, k5_seed_end = k5_stop - 2 * DAY, k1_start // 5
+    split = TIMESTAMP_ORIGIN + k1_start * 60
+    older = _load_history(api, TIMESTAMP_ORIGIN + k5_start * 300, split, minutes=5)
+    recent = _load_history(api, split, end)
+    k5 = decode_candles(older, TIMESTAMP_ORIGIN, k5_start, k5_seed_end,
+                        log_volume=False, interval_seconds=300)
+    k1 = decode_candles(recent, TIMESTAMP_ORIGIN, k1_start, k1_stop, log_volume=False)
+    # Native k5 seeds features only; an observed cross in the k1 window starts overlay coverage.
+    for index, candle in enumerate(k5, start=k5_start):
+        stream.seed_k5(index, candle)
+    for index, candle in enumerate(k1, start=k1_start):
+        stream.append(index, candle)
     return stream
 
 
@@ -1108,7 +1116,6 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
     api = GateIoFuturesRestApi(cfg, logger=logger, decimal_sizes=True)
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
-    # Keep one extra day for EMA/feature startup before collecting 24-hour donors.
     end = int(time.time()) // 60 * 60
     stream = _warm_stream(api, model, cfg, end)
     _require_hedge_mode(api.get_futures_account())
