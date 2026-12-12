@@ -69,16 +69,15 @@ Common meanings:
 ## Deploying The App On The Instance
 
 After SSH works, clone Chan and its Jiushu submodule on the EC2 instance as
-`ubuntu`. The EC2 `.pem` key only gets you onto the server; GitHub access is
-separate. If either repository is private, configure GitHub credentials on
-EC2 that can read it before cloning. The example uses SSH for Chan; Jiushu
-uses the HTTPS URL in [`.gitmodules`](../.gitmodules) unless you override it.
+`ubuntu`. Use HTTPS to clone the public repositories without GitHub
+credentials. The EC2 `.pem` key only gets you onto the server; it does not
+authenticate you to GitHub.
 
 ```bash
-sudo apt-get update && sudo apt-get install -y git
-git clone --recurse-submodules git@github.com:WanruXX/chan.git ~/chan-src
-cd ~/chan-src
-bash deploy/setup_ec2_ubuntu.sh
+sudo apt-get update && sudo apt-get install -y git &&
+  git clone --recurse-submodules https://github.com/WanruXX/chan.git ~/chan-src &&
+  cd ~/chan-src &&
+  bash deploy/setup_ec2_ubuntu.sh
 ```
 
 Downloading just the installer does not download the application. Running it
