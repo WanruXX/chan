@@ -68,13 +68,23 @@ Common meanings:
 
 ## Deploying The App On The Instance
 
-After SSH works, run:
+After SSH works, clone Chan and its Jiushu submodule on the EC2 instance as
+`ubuntu`. The EC2 `.pem` key only gets you onto the server; GitHub access is
+separate. If either repository is private, configure GitHub credentials on
+EC2 that can read it before cloning. The example uses SSH for Chan; Jiushu
+uses the HTTPS URL in [`.gitmodules`](../.gitmodules) unless you override it.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/WanruXX/chan/main/deploy/setup_ec2_ubuntu.sh -o setup_ec2_ubuntu.sh
-chmod +x setup_ec2_ubuntu.sh
-./setup_ec2_ubuntu.sh
+sudo apt-get update && sudo apt-get install -y git
+git clone --recurse-submodules git@github.com:WanruXX/chan.git ~/chan-src
+cd ~/chan-src
+bash deploy/setup_ec2_ubuntu.sh
 ```
+
+Downloading just the installer does not download the application. Running it
+from the checkout uses the local source instead of requiring `REPO_URL`.
+These commands are for a fresh install: the local-source installer replaces
+`/opt/chan`, including any existing `.env` and runtime logs there.
 
 Upload the trusted V2 model separately to `~/chan-models` as the service user.
 Set `CHAN_MODEL_PATH` to the absolute path of the uploaded file.

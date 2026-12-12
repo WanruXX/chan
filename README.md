@@ -293,34 +293,9 @@ message of a new UTC month opens a new file without a restart. Older logs
 are kept, and `error.log` and the order archives are unchanged. Generated logs
 are ignored by Git.
 
-For a basic EC2 Ubuntu deployment, SSH into the instance first.
-
-If the GitHub repo is public, you can bootstrap directly from GitHub:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/WanruXX/chan/main/deploy/setup_ec2_ubuntu.sh -o setup_ec2_ubuntu.sh
-chmod +x setup_ec2_ubuntu.sh
-./setup_ec2_ubuntu.sh
-```
-
-If the GitHub repo is private, use one of these approaches instead:
-
-```bash
-# Option 1: clone with an authenticated Git URL after configuring SSH or a token
-git clone git@github.com:WanruXX/chan.git
-cd chan
-./deploy/setup_ec2_ubuntu.sh
-
-# Option 2: copy the repo to the server first, then run the script from that checkout
-cd chan
-./deploy/setup_ec2_ubuntu.sh
-```
-
-For first-time private-repo installs that should clone directly to `/opt/chan`, set an authenticated `REPO_URL`:
-
-```bash
-REPO_URL=git@github.com:WanruXX/chan.git ./deploy/setup_ec2_ubuntu.sh
-```
+For a fresh EC2 Ubuntu deployment, follow the
+[EC2 quickstart](./deploy/aws_ec2_quickstart.md#deploying-the-app-on-the-instance)
+to clone Chan and its Jiushu submodule and run the installer from the checkout.
 
 Then create `/opt/chan/.env` on the instance with live Gate.io credentials and start the service:
 
