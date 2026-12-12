@@ -120,6 +120,8 @@ CHAN_GATE_ENV=live
 CHAN_MODEL_PATH=/home/ubuntu/chan-models/ETH_policy_v2.pkl
 CHAN_V2_INITIAL_BASE_USDT=1000
 CHAN_V2_INITIAL_POOL_USDT=4000
+# Optional live monitoring; uncomment and replace with your private ping URL.
+# CHAN_HEARTBEAT_URL=https://hc-ping.com/your-check-uuid
 ```
 
 ### Running the static-cell policy
@@ -206,8 +208,9 @@ trading pause; `--resume` cancels a scheduled stop.
 
 #### Healthchecks.io heartbeat
 
-Set `CHAN_HEARTBEAT_URL` in the server's `/opt/chan/.env` to your private
-Healthchecks.io ping URL before starting Chan. The live runner pings after
+To enable monitoring, set `CHAN_HEARTBEAT_URL` in the server's `/opt/chan/.env`
+to your private Healthchecks.io ping URL before starting Chan. Leave it unset
+to disable monitoring. The live runner pings after
 warmup when it has fresh completed candles, then every 15 minutes. Delivery runs off
 the trading loop; failed requests are retried after one minute. Demo and
 offline runs do not ping.
