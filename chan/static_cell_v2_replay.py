@@ -20,6 +20,7 @@ _A = {
 _B = {2: (40., 40.), 4: (40., 40.), 5: (40., 37.), 6: (40., .5),
       7: (40., .5), 8: (40., 40.), 9: (40., .5), 10: (40., 40.), 11: (7.5, 40.)}
 _DAY_SECONDS = 86400
+_FUNDING_CLOSE = _DAY_SECONDS - 60
 _LEVERAGE = 50
 _MAKER = .0002
 _TAKER = .0005
@@ -54,6 +55,9 @@ class V2Slot:
     def pnl(self, price):
         return (price - self.entry) * self.quantity * (1 if self.is_long else -1)
 
+    def net_pnl(self, price, exit_fee=0.):
+        return self.pnl(price) - self.quantity * (self.entry * _MAKER + price * exit_fee)
+
 
 class StaticCellV2Replay:
     def __init__(self, model: ProductionStaticCellV2, base: float):
@@ -70,14 +74,18 @@ class StaticCellV2Replay:
         self.liquidations: list[int] = []
         self.refill_at: int | None = None
         self.rejected = 0
+        self.budget_rejections: list[tuple[int, tuple[int, int]]] = []
 
     def _close(self, slot, now, price, reason, fee):
         self.cash += slot.pnl(price) - price * slot.quantity * fee
         slot.exit, slot.exit_price, slot.status = now, price, reason
 
-    def _fill(self, slot, bar, close, now):
+    def _book_fill(self, slot, now):
         self.cash -= slot.entry * slot.quantity * _MAKER
         slot.fill, slot.status = now, "open"
+
+    def _fill(self, slot, bar, close, now):
+        self._book_fill(slot, now)
         filled = torch.zeros_like(slot.plan["active"])
         filled[0, slot.index] = True
         on_time = slot.cycle is not None and not slot.cycle_closed
@@ -114,25 +122,31 @@ class StaticCellV2Replay:
         self.active = [slot for slot in self.active if slot.status in {"pending", "open"}]
 
     def _admit(self, native_id, plan):
-        reserved = sum(slot.margin for slot in self.active)
         window = plan["long_window"][0]
         for index in plan["active"][0].nonzero().flatten().tolist():
-            margin = min(self.base, self.equity) * margin_coefficient(plan, index)
-            if reserved + margin > .75 * self.equity + 1e-12:
-                self.rejected += 1
-                continue
-            entry = float(plan["entry_price"][0, index])
-            slot = V2Slot(native_id, index, plan, margin, _LEVERAGE * margin / entry,
-                          entry, bool(plan["is_long"][0]), window.cycle if window else None)
-            self.active.append(slot)
-            self.slots.append(slot)
-            reserved += margin
+            self._post(native_id, index, plan, margin_coefficient(plan, index),
+                       float(plan["entry_price"][0, index]), bool(plan["is_long"][0]),
+                       window.cycle if window else None)
+
+    def _post(self, native_id, index, plan, coefficient, entry, is_long, cycle):
+        margin = min(self.base, self.equity) * coefficient
+        if sum(slot.margin for slot in self.active) + margin > .75 * self.equity + 1e-12:
+            self.rejected += 1
+            self.budget_rejections.append((native_id, (native_id, index)))
+            return
+        slot = V2Slot(native_id, index, plan, margin, _LEVERAGE * margin / entry, entry, is_long, cycle)
+        self.active.append(slot)
+        self.slots.append(slot)
 
     def on_bar(self, native_id: int, candle: torch.Tensor, bar: V2Bar, plan=None):
         low, high, close = (float(candle[col]) for col in (KCol.LOW, KCol.HIGH, KCol.CLOSE))
         now = bar.close_time
         if self.refill_at is None:
             self._advance(bar, low, high, close)
+        self._settle_bar(now, close, lambda: self._admit(native_id, plan) if plan is not None else None)
+
+    def _settle_bar(self, now, close, post):
+        if self.refill_at is None:
             opened = [slot for slot in self.active if slot.fill is not None]
             self.equity = self.cash + sum(slot.pnl(close) for slot in opened)
             gross = sum(slot.quantity for slot in opened) * close
@@ -144,9 +158,9 @@ class StaticCellV2Replay:
                 self.active.clear()
                 self.cash = self.equity = 0.
                 self.liquidations.append(now)
-                self.refill_at = (now - 60) // _DAY_SECONDS * _DAY_SECONDS + _DAY_SECONDS
-            elif self.equity > 0 and plan is not None:
-                self._admit(native_id, plan)
+                self.refill_at = now // _DAY_SECONDS * _DAY_SECONDS + _FUNDING_CLOSE
+            elif self.equity > 0:
+                post()
         if self.refill_at is not None:
             if now == self.refill_at:
                 self.pool -= self.base

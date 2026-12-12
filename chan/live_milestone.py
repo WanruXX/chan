@@ -1,14 +1,16 @@
-"""Live-only milestone drain and transfer state machine."""
+"""Live-only milestone and transfer state machine."""
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from time import time
 from typing import Protocol
 from uuid import uuid4
+
+from chan.config.runtime import replace_env_file
 
 
 _KEY = "CHAN_V2_MILESTONE_STATE="
@@ -24,6 +26,7 @@ class Transfer:
     target: Decimal
     spot_before: Decimal | None = None
     tx_id: str | None = None
+    with_exposure: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,7 @@ class MilestoneState:
     shutdown_reason: str | None = None
     liquidation_at: int | None = None
     last_refilled_at: int | None = None
+    milestone_equity: Decimal | None = None
 
     @classmethod
     def initial(cls, base: Decimal):
@@ -65,7 +69,10 @@ class MilestoneStore:
             transfer = Transfer(
                 transfer["id"], *(Decimal(transfer[k]) for k in ("to_pool", "base", "pool", "target")),
                 spot_before=None if spot_before is None else Decimal(spot_before), tx_id=transfer.get("tx_id"),
+                with_exposure=transfer.get("with_exposure", False),
             )
+        if row.get("milestone_equity") is not None:
+            row["milestone_equity"] = Decimal(row["milestone_equity"])
         for key in ("base", "pool", "target"):
             row[key] = Decimal(row[key])
             if not row[key].is_finite() or row[key] < 0 or (row[key] == 0 and key != "pool"):
@@ -75,6 +82,10 @@ class MilestoneStore:
             raise ValueError("Pending funding transfer without a drain")
         if state.liquidation_at is not None and not state.draining:
             raise ValueError("Pending liquidation refill without a drain")
+        if state.milestone_equity is not None and (
+            not state.draining or not state.milestone_equity.is_finite() or state.milestone_equity <= 0
+        ):
+            raise ValueError("Invalid live milestone crossing equity")
         return state
 
     def save(self, state: MilestoneState) -> None:
@@ -94,33 +105,29 @@ class MilestoneStore:
             newline = "\r\n" if "\r\n" in text else "\n"
             tail = newline if text and not text.endswith(("\r", "\n")) else ""
             text += tail + payload + newline
-        temp = None
-        try:
-            with NamedTemporaryFile("w", dir=self.path.parent, encoding="utf-8", newline="",
-                                    delete=False) as stream:
-                temp = Path(stream.name)
-                stream.write(text)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, self.path)
-            if os.name == "posix":
-                directory = os.open(self.path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+        replace_env_file(self.path, text)
+        if os.name == "posix":
+            directory = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
 
 
 class MilestoneVenue(Protocol):
+    def exposure_matches(self, orders: dict[str, Decimal], positions: dict[str, Decimal]) -> bool:
+        ...
+
     def available_spot(self) -> Decimal:
         """Return confirmed transferable USDT from spot."""
         ...
 
     def flat_equity(self) -> Decimal | None:
         """Return marked equity only when positions and orders are confirmed absent."""
+        ...
+
+    def check_transfer(self, transfer: Transfer) -> None:
+        """Check venue collateral before saving a submission intent."""
         ...
 
     def submit_transfer(self, transfer: Transfer) -> str | None:
@@ -141,6 +148,10 @@ class LiveMilestone:
     @property
     def paused(self) -> bool:
         return self.state.draining or self.state.shutdown_reason is not None or self._checkpoint_failed
+
+    @property
+    def cancel_entries(self) -> bool:
+        return self.state.liquidation_at is not None or self.state.shutdown_reason is not None
 
     def check_liquidation_refill(self, spot_available: Decimal) -> bool:
         """Check confirmed spot availability before attempting the full liquidation refill."""
@@ -166,9 +177,15 @@ class LiveMilestone:
     def observe_close(self, marked_equity: Decimal) -> None:
         if not marked_equity.is_finite():
             raise ValueError("Invalid marked futures equity for milestone check")
-        if not self.paused and marked_equity + self.state.pool >= self.state.target:
-            self._checkpoint(replace(self.state, draining=True))
-            self.logger.info("milestone_drain_started stage=%s", self.state.stage)
+        if self.paused:
+            return
+        if marked_equity <= 0:
+            self._checkpoint(replace(self.state, shutdown_reason="nonpositive_futures_equity"))
+            self.logger.error("Nonpositive futures equity; stop when flat and reconcile in Gate before resuming")
+        elif marked_equity + self.state.pool >= self.state.target:
+            self._checkpoint(replace(self.state, draining=True, milestone_equity=marked_equity))
+            self.logger.info("milestone_hit stage=%s equity=%s pool=%s target=%s",
+                             self.state.stage, marked_equity, self.state.pool, self.state.target)
 
     def observe_liquidation(self, confirmed_at: int) -> None:
         """Persist a confirmed exchange liquidation time in Unix seconds."""
@@ -180,24 +197,29 @@ class LiveMilestone:
             return
         if self.state.transfer is not None or self.state.liquidation_at is not None:
             raise RuntimeError("Reconcile pending funding before recording another liquidation")
-        self._checkpoint(replace(self.state, draining=True, liquidation_at=confirmed_at))
+        self._checkpoint(replace(self.state, draining=True, liquidation_at=confirmed_at, milestone_equity=None))
         self.logger.warning("liquidation_refill_pending stage=%s liquidation_at=%s", self.state.stage, confirmed_at)
 
-    def advance(self, *, locally_flat: bool, now: int | None = None) -> None:
+    def advance(self, *, locally_flat: bool, now: int | None = None,
+                exposure_reconciled: Callable[[], bool] | None = None) -> None:
         if (self._checkpoint_failed or self.state.shutdown_reason is not None
-                or not self.state.draining or not locally_flat):
+                or not self.state.draining):
             return
         transfer = self.state.transfer
         liquidation = self.state.liquidation_at
+        with_exposure = liquidation is None and (transfer is None or transfer.with_exposure)
+        if with_exposure and transfer is None:
+            if exposure_reconciled is None or not exposure_reconciled():
+                return
+        elif not with_exposure and not locally_flat:
+            return
         if transfer is None:
-            if liquidation is not None and (int(time()) if now is None else now) < (
-                liquidation // _UTC_DAY + 1
-            ) * _UTC_DAY:
-                return
-            equity = self.venue.flat_equity()
-            if equity is None:
-                return
             if liquidation is not None:
+                if (int(time()) if now is None else now) < (liquidation // _UTC_DAY + 1) * _UTC_DAY:
+                    return
+                equity = self.venue.flat_equity()
+                if equity is None:
+                    return
                 if not equity.is_finite() or equity != 0:
                     raise RuntimeError("Refill requires a confirmed zero futures balance after liquidation")
                 spot_before = self.venue.available_spot()
@@ -206,14 +228,18 @@ class LiveMilestone:
                 base = self.state.base
                 transfer = Transfer(uuid4().hex, -base, base, self.state.pool - base, self.state.target, spot_before)
             else:
-                if not equity.is_finite() or equity <= 0:
-                    raise RuntimeError("Cannot reset milestone without positive confirmed futures equity")
+                equity = self.state.milestone_equity
+                if equity is None:
+                    raise RuntimeError("Legacy milestone has no saved crossing equity; reconcile it before resuming")
                 combined = equity + self.state.pool
                 base = combined / 5
                 pool = combined - base
                 delta = equity - base
                 spot_before = self.venue.available_spot() if delta else None
-                transfer = Transfer(uuid4().hex, delta, base, pool, pool + 4 * base, spot_before)
+                transfer = Transfer(uuid4().hex, delta, base, pool, pool + 4 * base, spot_before,
+                                    with_exposure=True)
+            if transfer.to_pool:
+                self.venue.check_transfer(transfer)
             self._checkpoint(replace(self.state, transfer=transfer))
             if transfer.to_pool:
                 tx_id = self.venue.submit_transfer(transfer)
@@ -222,7 +248,10 @@ class LiveMilestone:
                     self._checkpoint(replace(self.state, transfer=transfer))
         if transfer.to_pool and not self.venue.transfer_confirmed(transfer):
             return
-        if self.venue.flat_equity() != transfer.base:
+        if with_exposure:
+            if exposure_reconciled is None or not exposure_reconciled():
+                return
+        elif self.venue.flat_equity() != transfer.base:
             raise RuntimeError("Confirmed funding transfer does not match the flat futures reset balance")
         self._checkpoint(MilestoneState(
             transfer.base, transfer.pool, transfer.target,

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
-from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor
+from chan.static_cell_demo import DEMO_HOST, LIVE_HOST, StaticCellExecutor
 
 
 class Venue:
@@ -22,6 +22,9 @@ class Venue:
 
     def available_spot(self):
         return self.spot
+
+    def check_transfer(self, transfer):
+        pass
 
     def submit_transfer(self, transfer):
         self.sent.append(transfer)
@@ -46,7 +49,7 @@ def milestone(tmp_path):
     return restart, venue, env, original
 
 
-def test_drain_waits_for_both_flat_checks_and_splits_final_balance(milestone):
+def test_reset_uses_saved_crossing_mark_without_waiting_for_flatness(milestone):
     restart, venue, env, original = milestone
     controller = restart()
     controller.observe_close(Decimal(3900))
@@ -54,21 +57,16 @@ def test_drain_waits_for_both_flat_checks_and_splits_final_balance(milestone):
     controller.observe_close(Decimal(4200))
     controller = restart()
     assert controller.paused
-    venue.equity = Decimal(4100)
-    controller.advance(locally_flat=False)
-    venue.equity = None
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=False, exposure_reconciled=lambda: False)
     assert not venue.sent
-    venue.equity = Decimal(4100)
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=False, exposure_reconciled=lambda: True)
     transfer, = venue.sent
-    assert transfer.to_pool == Decimal(2480)
+    assert transfer.to_pool == Decimal(2560)
     assert controller.paused
-    venue.equity = transfer.base
     venue.confirmed = True
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=False, exposure_reconciled=lambda: True)
     assert not controller.paused
-    assert restart().state == MilestoneState(Decimal(1620), Decimal(6480), Decimal(12960), stage=1)
+    assert restart().state == MilestoneState(Decimal(1640), Decimal(6560), Decimal(13120), stage=1)
     assert env.read_bytes().startswith(original + b"\r\n")
 
 
@@ -79,18 +77,16 @@ def test_unknown_transfer_requires_reconciliation_and_is_not_resubmitted(milesto
     venue.equity = Decimal(4000)
     venue.lose_response = True
     with pytest.raises(TimeoutError):
-        controller.advance(locally_flat=True)
+        controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
     transfer, = venue.sent
     controller = restart()
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
     assert controller.paused
     assert venue.sent == [transfer]
     venue.confirmed = True
-    with pytest.raises(RuntimeError, match="flat futures reset balance"):
-        controller.advance(locally_flat=True)
+    controller.advance(locally_flat=True, exposure_reconciled=lambda: False)
     assert controller.paused
-    venue.equity = transfer.base
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
     assert not controller.paused
     assert venue.sent == [transfer]
 
@@ -106,9 +102,9 @@ def test_checkpoint_failure_blocks_entries_and_does_not_transfer(milestone, monk
 
     monkeypatch.setattr(controller.store, "save", fail)
     with pytest.raises(OSError):
-        controller.advance(locally_flat=True)
+        controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
     assert controller.paused
-    controller.advance(locally_flat=True)
+    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
     assert not venue.sent
 
 
@@ -187,4 +183,32 @@ def test_due_liquidation_refill_with_insufficient_spot_requests_shutdown(milesto
     venue.spot = Decimal(999)
     controller.advance(locally_flat=True, now=86400)
     assert restart().shutdown_ready(locally_flat=True)
+    assert not venue.sent
+
+
+def test_live_milestone_uses_marked_equity_and_current_pool_against_fixed_target(milestone):
+    restart, _, env, _ = milestone
+    MilestoneStore(env).save(MilestoneState(Decimal(1000), Decimal(3000), Decimal(8000)))
+    account = {"total": "4800", "unrealised_pnl": "199"}
+    runner = StaticCellExecutor(
+        SimpleNamespace(cfg=SimpleNamespace(gate_host=LIVE_HOST, max_hold_len=180,
+                                            gate_account_balance_field="total"),
+                        get_futures_account=lambda: account),
+        None, logging.getLogger(__name__), live=True, milestone=restart(),
+    )
+    runner.on_bar(60, 100, crossed=False)
+    assert not runner.milestone.paused
+    account["unrealised_pnl"] = "200"
+    runner.on_bar(120, 100, crossed=False)
+    assert restart().state.draining
+
+
+def test_nonpositive_marked_equity_latches_operator_review_without_transferring(milestone):
+    restart, venue, _, _ = milestone
+    controller = restart()
+    controller.observe_close(Decimal(0))
+    venue.equity = Decimal(0)
+    restarted = restart()
+    assert restarted.shutdown_ready(locally_flat=True)
+    restarted.advance(locally_flat=True)
     assert not venue.sent

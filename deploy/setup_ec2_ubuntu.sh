@@ -58,6 +58,7 @@ Create $APP_DIR/.env before starting the service, for example:
 GATE_API_KEY=...
 GATE_API_SECRET=...
 CHAN_GATE_ENV=live
+CHAN_MODEL_PATH=$APP_DIR/chan/models/ETH_policy_v2.pkl
 EOF
 fi
 
@@ -65,14 +66,10 @@ sudo cp "$APP_DIR/deploy/chan-live-trader.service" /etc/systemd/system/chan-live
 sudo install -m 755 "$APP_DIR/deploy/chan-live-trader" "$APP_DIR/.venv/bin/chan-live-trader"
 sudo ln -sfn "$APP_DIR/.venv/bin/chan-live-trader" /usr/local/bin/chan-live-trader
 sudo systemctl daemon-reload
-sudo systemctl enable chan-live-trader.service
 
 cat <<EOF
 Setup complete.
 
-Next steps:
-1. Create $APP_DIR/.env with Gate.io credentials.
-2. Start service: sudo systemctl start chan-live-trader
-3. View logs: sudo journalctl -u chan-live-trader -f
-4. Tail this month's runtime log: tail -F "$APP_DIR/chan/logs/runtime-\$(date -u +%Y-%m).log"
+The installer does not enable or start the service.
+See $APP_DIR/deploy/aws_ec2_quickstart.md for the supervised live opt-in.
 EOF

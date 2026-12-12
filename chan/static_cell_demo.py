@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pickle import UnpicklingError
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,13 +22,15 @@ from requests.exceptions import JSONDecodeError
 
 from chan.config.settings import Config
 from chan.config.runtime import save_model
-from chan.gateio_api import GateIoFuturesRestApi
+from chan.gate_funding import GateFundingVenue, futures_is_flat
+from chan.gateio_api import GateIoFuturesRestApi, _load_dotenv_if_present
 from chan.heartbeat import Heartbeat
-from chan.live_milestone import LiveMilestone
+from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
 from chan.models.model_loader import load_static_cell_model
 from chan.shutdown_control import ShutdownControl
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
-from chan.static_cell_executor import StaticCellModel
+from chan.static_cell_v2_replay import margin_coefficient
+from chan.static_cell_v2_stream import StaticCellV2Stream
 from chan.static_cell_stream import StaticCellStream
 from chan.utils.logging_utils import setup_runtime_logger
 from chan.utils.utilities import SEC_IN_MIN
@@ -39,7 +44,7 @@ POLL_SECONDS = 1
 MEMORY_CHECK_SECONDS = 30
 MEMORY_HEADROOM_KIB = 512 * 1024
 REPEAT_LOG_SECONDS = 5 * SEC_IN_MIN
-MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.70")
+MAX_ACTIVE_MARGIN_FRACTION = Decimal("0.75")
 SLOT_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError, IndexError)
 
 
@@ -97,12 +102,14 @@ class _Slot:
 
 @dataclass
 class _Signal:
-    plan: dict[str, torch.Tensor]
+    plan: dict
     slots: list[_Slot] = field(default_factory=list)
     crosses: int = 0
     entry_deadline: int | None = None
     exit_deadline: int | None = None
-    model: StaticCellModel | None = None
+    model: ProductionStaticCellV2 | None = None
+    k5_cycle: int | None = None
+    k5_deadline: int | None = None
 
 
 def _filled(order: dict) -> Decimal:
@@ -135,6 +142,7 @@ class StaticCellExecutor:
         if api.cfg.gate_host != (LIVE_HOST if live else DEMO_HOST):
             raise ValueError("Gate.io host does not match the selected static-cell execution mode")
         self.api = api
+        self.live = live
         self.model = model
         self.logger = logger
         self.archive_path = archive_path
@@ -145,7 +153,6 @@ class StaticCellExecutor:
         self.closes: dict[int, float] = {}
         self.scheduled_stop = False
         self.model_update_paused = False
-        self.model_update_draining = False
         self.milestone = milestone
         self._milestone_check_failed = False
         self._milestone_error_log = 0.
@@ -158,7 +165,8 @@ class StaticCellExecutor:
                 if self.milestone.shutdown_ready(locally_flat=not self.signals):
                     self.logger.error("self_shutdown reason=%s", self.milestone.state.shutdown_reason)
                     return True
-                self.milestone.advance(locally_flat=not self.signals)
+                self.milestone.advance(locally_flat=not self.signals,
+                                       exposure_reconciled=self._reconcile_funding_exposure)
             except (OSError, *SLOT_ERRORS):
                 self._log_milestone_error()
         return False
@@ -170,8 +178,44 @@ class StaticCellExecutor:
                 if not slot.archived and slot.forced_exit_reason is None:
                     slot.forced_exit_reason = "shutdown"
 
-    def on_bar(self, timestamp: int, close: float, *, crossed: bool):
+    def _reconcile_funding_exposure(self) -> bool:
+        assert self.milestone is not None
+        orders: dict[str, Decimal] = {}
+        positions: dict[str, Decimal] = {}
+
+        def reserve(order):
+            if order["status"] == "open":
+                orders[str(order["id"])] = abs(Decimal(str(order["left"])))
+
+        for signal in self.signals.values():
+            for slot in signal.slots:
+                if slot.archived:
+                    continue
+                if (slot.entry_lookup_missing or slot.accounted != _filled(slot.entry)
+                        or slot.forced_exit_reason is not None):
+                    return False
+                reserve(slot.entry)
+                mode = "dual_long" if Decimal(str(slot.entry["size"])) > 0 else "dual_short"
+                for lot in slot.lots:
+                    if lot.pending_exit is not None:
+                        return False
+                    remaining = lot.size
+                    if lot.exit_order is not None:
+                        reserve(lot.exit_order)
+                        remaining -= _filled(lot.exit_order)
+                    if remaining:
+                        positions[mode] = positions.get(mode, Decimal(0)) + remaining
+        if not self.milestone.venue.exposure_matches(orders, positions):
+            raise RuntimeError("Gate orders, positions, or equity are not reconciled for milestone funding")
+        return True
+
+    def on_bar(self, timestamp: int, close: float, *, crossed: bool, closed_k5_cycle: int | None = None,
+               post: Callable[[], None] | None = None):
         self.closes[timestamp] = close
+        if closed_k5_cycle is not None:
+            for signal in self.signals.values():
+                if signal.k5_cycle == closed_k5_cycle:
+                    signal.k5_deadline = timestamp
         if crossed:
             for signal in self.signals.values():
                 signal.crosses += 1
@@ -183,13 +227,24 @@ class StaticCellExecutor:
         if self.milestone is not None and not self.milestone.paused:
             try:
                 account = self.api.get_futures_account()
-                equity = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
-                self.milestone.observe_close(equity)
+                equity = self._equity(account)
+                if not equity.is_finite() or equity <= 0:
+                    self.milestone.observe_close(equity)
             except (OSError, *SLOT_ERRORS):
                 self._milestone_check_failed = True
                 self._log_milestone_error()
             else:
                 self._milestone_check_failed = False
+                if not self.milestone.paused:
+                    if post is not None:
+                        post()
+                    try:
+                        self.milestone.observe_close(equity)
+                    except (OSError, *SLOT_ERRORS):
+                        self._milestone_check_failed = True
+                        self._log_milestone_error()
+        elif self.milestone is None and post is not None:
+            post()
 
     def _log_milestone_error(self):
         now = time.monotonic()
@@ -284,7 +339,7 @@ class StaticCellExecutor:
 
     def _manage_slot(self, signal: _Signal, slot: _Slot, *, poll: bool):
         long = Decimal(str(slot.entry["size"])) > 0
-        draining = self.milestone is not None and self.milestone.paused
+        draining = self.milestone is not None and self.milestone.cancel_entries
         if slot.entry["status"] == "open" and signal.entry_deadline is not None:
             slot.entry = self._cancel(slot.entry)
             if Decimal(str(slot.entry["left"])):
@@ -292,9 +347,8 @@ class StaticCellExecutor:
                                  slot.entry["id"], slot.index, signal.entry_deadline, slot.entry["left"],
                                  slot.entry.get("finish_time"))
             self._collect_fills(slot)
-        elif poll and (self.scheduled_stop or draining or self.model_update_draining) and slot.entry["status"] == "open":
-            reason = ("scheduled_stop" if self.scheduled_stop else
-                      "milestone_drain" if draining else "model_update")
+        elif poll and (self.scheduled_stop or draining) and slot.entry["status"] == "open":
+            reason = "scheduled_stop" if self.scheduled_stop else "funding_shutdown"
             try:
                 slot.entry = self._cancel(slot.entry)
             except SLOT_ERRORS:
@@ -327,8 +381,11 @@ class StaticCellExecutor:
                 self._report_exit(slot, lot)
             if not lot.size:
                 continue
-            if signal.crosses >= 2 or (signal.entry_deadline is not None and lot.bar > signal.entry_deadline):
-                self._fallback(slot, lot, long, signal.exit_deadline)
+            overlay = self._overlay_at_fill(signal, lot)
+            deadline = signal.k5_deadline if overlay else signal.exit_deadline
+            late_entry = signal.entry_deadline is not None and lot.bar > signal.entry_deadline
+            if deadline is not None or late_entry:
+                self._fallback(slot, lot, long, deadline)
             elif not lot.quoted and lot.bar in self.closes:
                 self._quote(signal, slot, lot, long)
 
@@ -376,7 +433,8 @@ class StaticCellExecutor:
         close = torch.full_like(signal.plan["entry_price"], torch.nan)
         close[0, slot.index] = self.closes[lot.bar]
         model = self.model if signal.model is None else signal.model
-        update = model.policy_update_t1(signal.plan, close, filled)
+        overlay = filled if self._overlay_at_fill(signal, lot) else torch.zeros_like(filled)
+        update = model.policy_update_t1(signal.plan, close, filled, k5_overlay_on_time=overlay)
         if bool(update["post_exit"][0, slot.index]):
             price = self._round_price(float(update["exit_price"][0, slot.index]), buy=not long)
             lot.exit_order = self._submit_exit(lot, long, price)
@@ -392,6 +450,11 @@ class StaticCellExecutor:
         if lot.exit_order is None:
             self.logger.info("take_profit_not_posted entry=%s slot=%s fill_bar=%s", slot.entry["id"], slot.index, lot.bar)
         lot.quoted = True
+
+    @staticmethod
+    def _overlay_at_fill(signal: _Signal, lot: _Lot) -> bool:
+        return (signal.k5_cycle is not None
+                and (signal.k5_deadline is None or lot.bar <= signal.k5_deadline))
 
     def _fallback(self, slot: _Slot, lot: _Lot, long: bool, t3_bar: int | None):
         order = lot.exit_order
@@ -497,7 +560,13 @@ class StaticCellExecutor:
             rounding=ROUND_FLOOR if buy else ROUND_CEILING,
         ) * tick
 
-    def enter(self, timestamp: int, plan: dict[str, torch.Tensor]):
+    def _equity(self, account: dict) -> Decimal:
+        balance = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
+        if self.live:
+            balance += Decimal(str(account["unrealised_pnl"]))
+        return balance
+
+    def enter(self, timestamp: int, plan: dict):
         if (self.model_update_paused or self._milestone_check_failed
                 or (self.milestone is not None and self.milestone.paused)):
             return
@@ -511,34 +580,44 @@ class StaticCellExecutor:
         multiplier = Decimal(str(spec["quanto_multiplier"]))
         account = self.api.get_futures_account()
         _require_hedge_mode(account)
-        equity = Decimal(str(account[self.api.cfg.gate_account_balance_field]))
+        equity = self._equity(account)
         available = Decimal(str(account["available"]))
         leverage = Decimal(self.api.cfg.gate_leverage)
+        if not equity.is_finite() or not available.is_finite() or equity <= 0 or available <= 0:
+            self.logger.warning("Skipping entries: Gate equity or available collateral is not positive and finite")
+            return
+        if self.milestone is not None:
+            base = self.milestone.state.base
+        else:
+            # Testnet has no wallet funding; keep its first observed equity as the stage base.
+            if not hasattr(self, "_demo_base"):
+                self._demo_base = equity
+            base = self._demo_base
         margin_limit = equity * MAX_ACTIVE_MARGIN_FRACTION
         active_margin = sum(slot.active_margin() for s in self.signals.values() for slot in s.slots)
-        signal = _Signal(plan, model=self.model)
+        window = plan["long_window"][0] if long else None
+        signal = _Signal(plan, model=self.model, k5_cycle=window.cycle if window is not None else None)
         self.signals[timestamp] = signal
         for index in active:
-            fraction = Decimal(str(float(plan["margin"][0, index])))
+            margin = min(base, equity) * Decimal(str(margin_coefficient(plan, index)))
             price = self._round_price(float(plan["entry_price"][0, index]), buy=long)
             margin_per_contract = price * multiplier / leverage
-            size = (equity * fraction / margin_per_contract).to_integral_value(rounding=ROUND_FLOOR)
-            margin = size * margin_per_contract
+            size = (margin / margin_per_contract).to_integral_value(rounding=ROUND_FLOOR)
             if not minimum <= size <= maximum or margin > available:
                 self.logger.info("Skipping slot %d: order size or account limit", index)
                 continue
             if active_margin + margin > margin_limit:
-                self.logger.info("Skipping slot %d: pending entries and open positions would exceed 70%% margin", index)
+                self.logger.info("Skipping slot %d: pending entries and open positions would exceed 75%% margin", index)
                 continue
             hold_deadline = time.monotonic() + self.max_hold_seconds
             order = self._submit(size if long else -size, price, reduce_only=False)
             if order is None:
                 continue
-            slot = _Slot(index, order, margin_per_contract, hold_deadline)
+            slot = _Slot(index, order, margin / size, hold_deadline)
             signal.slots.append(slot)
             self.logger.info("entry_posted signal=%s slot=%s order=%s price=%s margin=%s size=%s exchange_time=%s",
                              timestamp, index, order["id"], price, margin, size, order.get("create_time"))
-            reserved = slot.active_margin()
+            reserved = margin
             active_margin += reserved
             available -= reserved
         if not signal.slots:
@@ -555,20 +634,20 @@ def _load_history(api, start: int, end: int) -> list[dict]:
 
 
 def _warm_stream(api, model, cfg, end):
-    bootstrap = 3 * DAY
-    candles = _load_history(api, end - bootstrap * 60, end)
-    start = (end - bootstrap * 60 - TIMESTAMP_ORIGIN) // 60
-    market = decode_candles(candles, TIMESTAMP_ORIGIN, start, start + bootstrap, log_volume=False)
-    stream = StaticCellStream(model, cfg)
-    for index, candle in enumerate(market, start=start):
-        stream.append(index, candle)
+    start = (end - TIMESTAMP_ORIGIN) // 60 - 10 * DAY
+    stream = StaticCellV2Stream(model, cfg)
+    stop = (end - TIMESTAMP_ORIGIN) // 60
+    for first in range(start, stop, 1000):
+        last = min(first + 1000, stop)
+        candles = _load_history(api, TIMESTAMP_ORIGIN + first * 60, TIMESTAMP_ORIGIN + last * 60)
+        market = decode_candles(candles, TIMESTAMP_ORIGIN, first, last, log_volume=False)
+        for index, candle in enumerate(market, start=first):
+            stream.append(index, candle)
     return stream
 
 
 def _prepare_update(path, cfg, end):
     model = load_static_cell_model(path)
-    if isinstance(model, ProductionStaticCellV2):
-        raise ValueError("Gate execution for policy V2 is disabled pending replay and funding reconciliation")
     api = GateIoFuturesRestApi(cfg)
     try:
         return model, _warm_stream(api, model, cfg, end)
@@ -592,22 +671,20 @@ class _ModelUpdate:
             raise ValueError("Model update requires an existing absolute path")
         self.path = path
         self.future = self.worker.submit(_prepare_update, path, self.runner.api.cfg, end)
-        self.runner.model_update_paused = True
         self.logger.info("model_update_started path=%s", path)
 
     def append(self, native_id, candle):
-        if self.runner.model_update_paused:
+        if self.future is not None or self.candidate is not None:
             if len(self.pending) < 3 * DAY + 1:
                 self.pending.append((native_id, candle.clone()))
 
-    def step(self):
+    def step(self, end: int):
         try:
             if self.future is not None:
                 if not self.future.done():
                     return None
                 completed, self.future = self.future, None
                 self.candidate = completed.result()
-                self.runner.model_update_draining = True
             if self.candidate is None:
                 return None
             if len(self.pending) > 3 * DAY:
@@ -616,24 +693,21 @@ class _ModelUpdate:
             for _ in range(min(len(self.pending), 20)):
                 index, candle = self.pending.popleft()
                 stream.append(index, candle)
-            if self.pending or any(
-                not slot.archived and (slot.entry["status"] == "open" or slot.accounted < _filled(slot.entry))
-                for signal in self.runner.signals.values() for slot in signal.slots
-            ):
+            if self.pending or self.runner.signals or int(time.time()) // 60 * 60 != end:
                 return None
             now = time.monotonic()
             if now < self.next_verify:
                 return None
             try:
-                orders = self.runner.api.get_open_contract_orders()
-                if not isinstance(orders, list) or any(
-                    order.get("reduce_only", order.get("is_reduce_only")) is not True for order in orders
-                ):
-                    raise ValueError("Cannot verify that all Gate entry orders were cancelled")
+                if not futures_is_flat(self.runner.api):
+                    return None
             except SLOT_ERRORS:
                 self.next_verify = now + REPEAT_LOG_SECONDS
-                self.logger.exception("model_update_waiting_for_entry_reconciliation")
+                self.logger.exception("model_update_waiting_for_flat_account")
                 return None
+            if int(time.time()) // 60 * 60 != end:
+                return None
+            self.runner.model_update_paused = True
             save_model(self.path)
         except (OSError, EOFError, ImportError, AttributeError, UnpicklingError, *SLOT_ERRORS):
             self.logger.exception("model_update_failed; keeping the previous model")
@@ -648,7 +722,6 @@ class _ModelUpdate:
         self.candidate = None
         self.pending.clear()
         self.next_verify = 0.
-        self.runner.model_update_draining = False
         self.runner.model_update_paused = False
 
 
@@ -678,12 +751,13 @@ def _available_memory_kib() -> int:
 
 
 def _trim_under_memory_pressure(stream: StaticCellStream, runner: StaticCellExecutor, logger,
-                                available: int) -> bool:
+                                available: int, *, seconds: int = 60) -> bool:
     if available >= MEMORY_HEADROOM_KIB:
         return False
     before = len(stream.local.closes)
     if stream.last_id is not None and stream.trim_history():
-        runner.trim_closes(TIMESTAMP_ORIGIN + stream.last_id * SEC_IN_MIN)
+        if seconds == 60:
+            runner.trim_closes(TIMESTAMP_ORIGIN + stream.last_id * SEC_IN_MIN)
         logger.warning("Low host memory (%.0f MiB available): trimmed candle history from %d to %d bars",
                        available / 1024, before, len(stream.local.closes))
     else:
@@ -692,31 +766,73 @@ def _trim_under_memory_pressure(stream: StaticCellStream, runner: StaticCellExec
     return True
 
 
+def _initial_live_state(env_path: Path) -> MilestoneState:
+    if not env_path.is_file():
+        raise RuntimeError("Live V2 requires a writable .env for the funding checkpoint")
+    _load_dotenv_if_present(env_path)
+    if os.environ.get("CHAN_V2_ENABLE_LIVE") != "1":
+        raise RuntimeError("Set CHAN_V2_ENABLE_LIVE=1 to opt into supervised live V2 trading")
+    try:
+        base = Decimal(os.environ["CHAN_V2_INITIAL_BASE_USDT"])
+        pool = Decimal(os.environ["CHAN_V2_INITIAL_POOL_USDT"])
+        initial = MilestoneState.initial(base)
+        if not pool.is_finite() or pool != initial.pool:
+            raise ValueError("Invalid initial pool")
+    except (KeyError, ArithmeticError, ValueError) as exc:
+        raise ValueError("Set a positive CHAN_V2_INITIAL_BASE_USDT and a CHAN_V2_INITIAL_POOL_USDT four times that base") from exc
+    return initial
+
+
+def _start_live_milestone(api, logger, initial: MilestoneState, env_path: Path) -> LiveMilestone:
+    venue = GateFundingVenue(api)
+    store = MilestoneStore(env_path)
+    milestone = LiveMilestone(initial, store, venue, logger)
+    equity = venue.flat_equity()
+    if equity is None:
+        raise RuntimeError("Start live V2 only when the entire USDT futures account has no positions or open orders")
+    state = milestone.state
+    if state is initial:  # No checkpoint exists yet.
+        if equity != initial.base:
+            raise RuntimeError("Initial flat futures balance must equal CHAN_V2_INITIAL_BASE_USDT")
+        if venue.available_spot() < initial.pool:
+            raise RuntimeError("Initial available spot USDT is below CHAN_V2_INITIAL_POOL_USDT")
+        store.save(initial)
+    if equity <= 0 and not milestone.paused:
+        raise RuntimeError("Cannot resume live V2 with zero futures equity; reconcile funding before restarting")
+    logger.info("Live V2 funding checkpoint stage=%s base=%s pool=%s target=%s paused=%s",
+                state.stage, state.base, state.pool, state.target, milestone.paused)
+    return milestone
+
+
 def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Path | None = None):
+    env_path = Path.cwd() / ".env"
+    initial = _initial_live_state(env_path) if live else None
     mode = "live" if live else "demo"
     cfg = (Config(gate_host=LIVE_HOST) if live else
            Config(gate_host=DEMO_HOST, gate_api_key_env="GATE_DEMO_API_KEY",
                   gate_api_secret_env="GATE_DEMO_API_SECRET"))
     logger = setup_runtime_logger(cfg, name=f"chan.static_cell.{mode}")
     model = load_static_cell_model(model_path)
-    if isinstance(model, ProductionStaticCellV2):
-        raise RuntimeError("Gate execution for policy V2 is disabled pending replay and funding reconciliation")
     api = GateIoFuturesRestApi(cfg, logger=logger, decimal_sizes=True)
     _require_hedge_mode(api.get_futures_account())
     _require_flat_contract(api, mode)
-    runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl", live=live)
     # Keep one extra day for EMA/feature startup before collecting 24-hour donors.
     end = int(time.time()) // 60 * 60
     stream = _warm_stream(api, model, cfg, end)
-    candle = None
     _require_hedge_mode(api.get_futures_account())
-    _require_flat_contract(api, mode)
+    milestone = None
+    if initial is None:
+        _require_flat_contract(api, mode)
+    else:
+        milestone = _start_live_milestone(api, logger, initial, env_path)
+    runner = StaticCellExecutor(api, model, logger, Path(cfg.log_dir) / f"{mode}_finished_orders.jsonl",
+                                live=live, milestone=milestone)
     api.set_static_cell_leverage()
     heartbeat_url = os.environ.get("CHAN_HEARTBEAT_URL") if live else None
     heartbeat = Heartbeat(heartbeat_url, logger) if heartbeat_url else None
     control = ShutdownControl(shutdown_socket, logger) if shutdown_socket is not None else None
     update = _ModelUpdate(runner, logger) if control is not None else None
-    logger.info("Gate.io %s ready: %d completed one-minute candles", mode, len(stream.local.closes))
+    logger.info("Gate.io %s ready: V2 k1/k5 warmup complete", mode)
     next_memory_check = time.monotonic() if sys.platform == "linux" else float("inf")
     next_pressure_trim = 0.0
     next_memory_error_log = 0.0
@@ -737,8 +853,11 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                         logger.warning("Could not check host memory: %s", exc)
                         next_memory_error_log = began + REPEAT_LOG_SECONDS
                 else:
-                    if began >= next_pressure_trim and _trim_under_memory_pressure(stream, runner, logger, available):
-                        next_pressure_trim = began + REPEAT_LOG_SECONDS
+                    if began >= next_pressure_trim:
+                        trimmed = [_trim_under_memory_pressure(clock, runner, logger, available, seconds=seconds)
+                                   for clock, seconds in ((stream.k1, 60), (stream.k5, 300))]
+                        if any(trimmed):
+                            next_pressure_trim = began + REPEAT_LOG_SECONDS
             if control is not None and control.approved:
                 if heartbeat is not None:
                     heartbeat.step(time.monotonic(), ready=False)
@@ -753,25 +872,31 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
                     market = decode_candles(new, TIMESTAMP_ORIGIN, next_id,
                                             (latest - TIMESTAMP_ORIGIN) // 60, log_volume=False)
                     for index, (bar, candle) in enumerate(zip(new, market), start=next_id):
-                        crossed, signal = stream.append(index, candle)
-                        runner.on_bar(bar["t"], float(bar["c"]), crossed=crossed)
+                        observation = stream.append(index, candle)
+                        signal = observation.k1_signal
+                        post = None
+                        if (signal is not None and signal.ready and bar["t"] + 60 == latest == now
+                                and int(time.time()) - latest < 60 and (control is None or not control.paused)):
+                            post = partial(_enter_latest, runner, runner.model, signal.model_inputs(),
+                                           candle[KCol.CLOSE].reshape(1), bar["t"], observation.posting)
+                        runner.on_bar(bar["t"], float(bar["c"]), crossed=observation.k1_cross,
+                                      closed_k5_cycle=observation.closed_k5_cycle, post=post)
                         if update is not None:
                             update.append(index, candle)
-                        if stream.trimmed:
+                        if stream.k1.trimmed:
                             runner.trim_closes(bar["t"])
-                            logger.info("Trimmed %s candle history to %s completed bars", mode, len(stream.local.closes))
+                        for label, clock in (("k1", stream.k1), ("k5", stream.k5)):
+                            if clock.trimmed:
+                                logger.info("Trimmed %s history to %s completed bars", label, len(clock.local.closes))
                     end = latest
-                    if (signal is not None and signal.ready and latest == now and int(time.time()) - latest < 60
-                            and (control is None or not control.paused)):
-                        _enter_latest(runner, runner.model, signal.model_inputs(),
-                                      candle[KCol.CLOSE].reshape(1), new[-1]["t"])
             if update is not None and not control.paused:
-                replacement = update.step()
+                replacement = update.step(end)
                 if replacement is not None:
                     stream = replacement
                     model = runner.model
             if heartbeat is not None:
-                heartbeat.step(time.monotonic(), ready=int(time.time()) - end < 120)
+                needs_review = milestone is not None and milestone.paused
+                heartbeat.step(time.monotonic(), ready=not needs_review and int(time.time()) - end < 120)
             time.sleep(max(0, POLL_SECONDS - (time.monotonic() - began)))
     except KeyboardInterrupt:
         logger.info("Gate.io %s runner interrupted", mode)
@@ -788,6 +913,8 @@ def run_static_cell(model_path: Path, *, live: bool = False, shutdown_socket: Pa
 
 
 @torch.inference_mode()
-def _enter_latest(runner, model, inputs, close, timestamp: int):
-    forecasts = model(**inputs)
-    runner.enter(timestamp, model.policy_entry_t0(forecasts, t0_close=close, is_long=inputs["is_long"]))
+def _enter_latest(runner, model, inputs, close, timestamp: int, posting):
+    forecasts = model.k1(**inputs)
+    runner.enter(timestamp, model.policy_entry_t0(
+        forecasts, t0_close=close, is_long=inputs["is_long"], k5_states=[posting],
+    ))

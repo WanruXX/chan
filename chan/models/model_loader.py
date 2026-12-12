@@ -6,7 +6,7 @@ from policy.policy_v1_inference import ProductionStaticCellV1
 from policy.policy_v2 import ProductionK5Context, ProductionStaticCellV2
 
 
-def load_static_cell_model(path: str | Path) -> ProductionStaticCellV1 | ProductionStaticCellV2:
+def load_static_cell_model(path: str | Path) -> ProductionStaticCellV2:
     """Load an already assembled, calibrated policy from a trusted pickle."""
     with Path(path).expanduser().open("rb") as stream:
         artifact = pickle.load(stream)
@@ -16,6 +16,4 @@ def load_static_cell_model(path: str | Path) -> ProductionStaticCellV1 | Product
                 and model.k1.policy is not None and isinstance(model.k5, ProductionK5Context)
                 and getattr(model.k5, "gate", None) is not None):
             return model.cpu().eval()
-    elif isinstance(model, ProductionStaticCellV1) and model.policy is not None:
-        return model.cpu().eval()
-    raise TypeError("Static-cell pickle must contain a calibrated policy under 'model'")
+    raise TypeError("Static-cell execution requires a calibrated V2 policy under 'model'")

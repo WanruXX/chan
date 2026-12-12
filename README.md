@@ -36,94 +36,60 @@ in the same JSON format. Export the k5 expectations from the same history,
 including the preceding mature EX donors. The fixture does not include
 expected funded V2 account outcomes.
 
-V2 Gate execution is disabled pending fixture parity and live order, milestone,
-and transfer reconciliation. No orders or transfers are sent by this replay.
+No orders or transfers are sent by this replay.
 
-The live milestone controller pauses new entries at a milestone, cancels
-unfilled entry quantities, and keeps managing fills until both the runner and
-the venue confirm there are no remaining orders or positions. It then uses the
-actual flat balance to calculate the split, including any gain or loss during
-the drain. The controller stores the stage and pending transfer in
-`CHAN_V2_MILESTONE_STATE` in the local `.env`, separate from the initial
-settings. It does not retry an uncertain transfer; it waits for confirmation
-of that exact transfer and the new balance before unpausing.
+Run `python -m pytest -q -rs tests/test_v2_account_resume.py` to check the
+separate production funded-account fixture in `scripts/executor_fixture`.
+These tests resume from the saved checkpoint and use the fixture's candidate
+events to validate account execution independently of model inference.
+They compare each close through the two-day follow-up and require a complete
+post-refill trade in the liquidation case.
+Missing cases are reported as skipped, not passed.
 
-For a confirmed liquidation, the live refill guard requires the full current
-base to be covered by both available spot funds and the virtual pool. Chan
-waits until the next UTC day and requires a confirmed flat futures account
-with zero remaining equity before requesting the refill. Once the transfer
-and resulting balance are confirmed, it deducts that amount from the
-persisted pool without changing the stage, base or target. An uncertain
-transfer keeps entries paused and is not resubmitted. On a confirmed shortfall,
-Chan records a shutdown reason, allows no partial refill or new entries, and
-exits only after confirming flatness. The checkpoint keeps the runner stopped
-across restarts pending operator review.
+The live milestone controller sizes crossing-bar posts against the old base,
+then calculates the 4:1 pool-to-futures split from the saved crossing mark,
+including overshoot. Open positions, resting entries, and exit deadlines carry
+through unchanged. The controller pauses only new posts while it verifies the
+exact transfer, the spot balance change, and the live futures orders and Hedge
+positions. It continues normal fill and exit handling. Gate must have enough
+available collateral for the full transfer; Chan does not flatten, clip the
+amount, or automatically resend an uncertain transfer. The controller stores
+the stage and transfer intent in `CHAN_V2_MILESTONE_STATE` in `.env`.
 
 The Gate funding adapter checks the exact transfer record and verifies both
 balances. A missing status (including `ORDER_NOT_EXISTS`) is unconfirmed,
-even when balances match; Chan does not retry the transfer. The V2 CLI remains
-disabled until liquidation detection and live order recovery are wired in.
+even when balances match; Chan does not retry the transfer. With open positions,
+futures equity can move after the crossing mark and is not required to equal
+the new sizing base exactly.
 The offline replay still applies milestone resets immediately, as
 specified by the historical policy.
 
-## Static-cell v1 replay
+## Supervised Gate.io production (V2)
 
-Run from the checkout with the trusted `chan\models\ETH_policy_v1.pkl` and the
-Jiushu replay sample in `scripts\executor_sample`:
+Production requires `CHAN_V2_ENABLE_LIVE=1` and a dedicated, flat USDT futures
+account. It resumes the saved funding checkpoint and automatically handles
+milestone transfers, but does not restore open orders or positions after a
+crash or automatically refill after liquidation. Nonpositive marked equity
+outside an existing funding pause stops new entries and persists the need for review.
+See the [EC2 launch and recovery instructions](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy).
 
-```powershell
-python -m scripts.static_cell_replay
-```
-
-For the incremental check, run
-`python -m scripts.static_cell_replay --minute-by-minute`. It feeds one
-completed candle at a time into the same stateful feature updater as demo mode.
-It treats candle touches as fills at bar end; a new exit quote cannot fill on
-its entry fill bar. The default replay remains the offline batch reference.
-
-The replay loads `artifact["model"]` directly and reconstructs inputs from
-`klines.json`: signals on the original minute axis, local feature pairs,
-four-hour macro features, 24-hour volatility, and 24-hour EX surprise history.
-Only bounded EX outcomes that mature strictly before a signal contribute to
-that signal's surprise context. The fixture pickle provides assertions, not
-inference inputs. The replay compares test-window features, BCRCM ranks,
-forecasts, t0 plans, fill/cancel/exit events, and fee-net returns.
-
-The supplied sample has 2,880 warmup candles and 10,080 test-window candles.
-The training notebook reserves the last 1,440 candles for resolving outcomes
-without opening new signals. Warmup starts from a cold EMA state, so the earliest
-warmup rows aren't claimed to match the trainer and never place orders.
-
-The order lifecycle uses candle touches and long-MACD histogram crossings.
-The fill-bar close determines each slot's maker exit; the first crossing
-cancels unfilled entries, and the second closes remaining positions after
-checking for maker fills. This is an offline batch check, not a live or
-incremental startup test.
-
-### Gate.io demo and production (V1 only)
+## Gate.io testnet (V2)
 
 With `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET` in `.env`, use a dedicated
 Gate.io testnet account in standard Hedge mode with no existing ETH_USDT orders
 or position:
 
 ```powershell
-python main.py --static-cell-demo --model chan\models\ETH_policy_v1.pkl
+python main.py --static-cell-demo
 ```
 
-For a compatible V1 bundle, use `--static-cell-live --model` with its path,
-with `GATE_API_KEY`
-and `GATE_API_SECRET`. This uses the fixed production host and requires a
-flat ETH_USDT account in standard Hedge mode. Keep the first run supervised
-and don't run another trader against the same account and contract. See the
-[EC2 setup](deploy/aws_ec2_quickstart.md#running-the-static-cell-policy) for the
-service override.
-
-Both modes run the static-cell policy. They fetch 4,320
-completed minute candles in pages and then
-target a one-second fill polling interval (REST latency and feature calculation
+The runner fetches ten days of completed one-minute candles in pages,
+maintains independent k1 and k5 state, and then
+targets a one-second fill polling interval (REST latency and feature calculation
 can extend it). Exchange trade timestamps determine the fill bar. The runner
 requests full-precision Gate.io contract sizes and tracks fractional fills
-without rounding, even for whole-contract entries. At t3 it cancels remaining maker exits before
+without rounding, even for whole-contract entries. On each lot's exit deadline
+(native k1 t3 or the assigned k5 cross), it cancels remaining maker exits before
 sending reduce-only IOC orders for the slot's remaining quantity. If Gate
 rejects a post-only take-profit because it would fill immediately, the runner
 immediately tries a reduce-only market IOC for that lot. The market fill can
@@ -132,7 +98,7 @@ Long and short slots can coexist; exits reduce only their own leg. One-Way and
 Hedge Split modes are not supported by this runner.
 
 `Config.max_hold_len` caps each slot's lifetime from entry order submission
-(300 minutes by default). At expiry, the runner cancels any unfilled entry
+(180 minutes by default). At expiry, the runner cancels any unfilled entry
 and resting exits, reconciles their fills, and sends a reduce-only market
 IOC for the confirmed remainder. It checks this deadline on polls even
 without a new candle or MACD crossing. The cap requires the runner to be alive.
@@ -147,9 +113,10 @@ errors outside slot management or recover state after a process restart.
 
 The static-cell runner has no fixed order-count limit. For ETH_USDT, it skips
 any new slot that would put the combined entry margin of pending orders and
-filled-but-not-closed contracts above 70% of account equity, summing both sides
-without netting. Margin is based on
-the rounded entry price, contract quantity, and leverage. Confirmed
+filled-but-not-closed contracts above 75% of account equity, summing both sides
+without netting. Each slot reserves its V2 sleeve allocation against the
+lesser of current futures equity and the testnet starting equity; contract
+size is rounded down. Confirmed
 cancellations and exit fills free capacity; resting exit orders do not count
 as additional exposure. Existing slots are not resized.
 
@@ -174,7 +141,7 @@ archive one record per finished slot in their respective modes,
 including raw entry, entry trades, and terminal exit responses. Unfilled
 cancellations are archived without a post-close balance lookup.
 
-After the three-day warmup, the static-cell runner attempts to trim candle and indicator
+The static-cell runner attempts to trim k1 candle and indicator
 history every 10,080 completed minutes (weekly), retaining 4,320 bars. On
 Linux it also checks available RAM every 30 seconds and attempts an early trim
 below 512 MiB, at most once every five minutes. It skips a trim if it would
@@ -183,10 +150,33 @@ attach a fixed price stop to entry orders; its max-hold safeguard remains in pla
 
 ### Update the model without restarting
 
-Run this as the same user as the service, with a trusted, readable policy bundle:
+Before starting Chan, set `CHAN_MODEL_PATH` in `.env` to the trusted V2
+bundle. Relative paths are resolved from the directory containing `.env`.
+There is no built-in startup model path. If upgrading an installation that
+used `chan-runtime.yaml`, copy its active model path into `.env` before
+restarting.
+
+Upload the trusted V2 pickle directly to EC2. From Windows PowerShell, replace
+the key path, instance address, and local model path:
+
+```powershell
+$key = "$HOME\Downloads\chan-ec2.pem"
+$server = "ubuntu@YOUR_EC2_PUBLIC_IP"
+$model = "C:\path\to\ETH_policy_v2_20261212.pkl"
+
+ssh -i $key $server 'install -d -m 700 "$HOME/chan-models"'
+scp -i $key $model "${server}:chan-models/ETH_policy_v2_20261212.pkl"
+ssh -i $key $server
+```
+
+Use a new versioned filename for each upload; don't overwrite the active bundle.
+This keeps model files outside the Git checkout, so no commit or `git pull` is
+needed for model updates.
+
+After the upload succeeds, run this on EC2 as the service user (`ubuntu`):
 
 ```shell
-chan-live-trader update --model-path /opt/chan/chan/models/replacement.pkl
+chan-live-trader update --model-path "$HOME/chan-models/ETH_policy_v2_20261212.pkl"
 ```
 
 The EC2 setup installs `chan-live-trader`; on an existing deployment you can
@@ -194,13 +184,13 @@ also run `/opt/chan/.venv/bin/python /opt/chan/main.py update --model-path …`.
 The command acknowledges the request; check the runtime log for
 `model_update_activated` or `model_update_failed`.
 
-Chan pauses new entries while loading and warming up the replacement. After
-validation it cancels unfilled entry quantities and reconciles any fills
-that raced cancellation. Existing fills stay on their original model and
-exit schedule. Chan records the replacement in `chan-runtime.yaml` only
-after it can switch safely, then resumes new entries. The service uses that
-saved path on restart. The generated file uses YAML-compatible JSON; leave
-credentials and funding state in `.env`. Live V2 bundles are still rejected.
+Chan loads and warms the replacement in the background while the old model
+continues trading. The update does not cancel orders or close positions.
+Once the replacement is caught up and both Chan and Gate confirm there are
+no outstanding orders or positions, Chan briefly pauses new entries to switch
+between completed minutes. It updates `CHAN_MODEL_PATH` atomically at activation;
+if preparation or persistence fails, the old model remains active. A busy
+account may delay activation indefinitely. The runner needs a control socket.
 
 ### Manual Gate transfer smoke test
 

@@ -27,6 +27,15 @@ def _is_not_indexed(exc: HTTPError) -> bool:
     return isinstance(body, dict) and body.get("label") == "ORDER_NOT_EXISTS"
 
 
+def futures_is_flat(api: GateIoFuturesRestApi) -> bool:
+    root = f"/futures/{api.cfg.gate_settle}"
+    orders = api._private_request("GET", f"{root}/orders", params={"status": "open", "limit": 1})
+    positions = api._private_request("GET", f"{root}/positions", params={"holding": "true", "limit": 1})
+    if not isinstance(orders, list) or not isinstance(positions, list):
+        raise ValueError("Cannot verify Gate futures account flatness")
+    return not orders and not positions
+
+
 class GateFundingVenue:
     def __init__(self, api: GateIoFuturesRestApi):
         if api.cfg.gate_host != "https://api.gateio.ws" or api.cfg.gate_settle != "usdt":
@@ -44,34 +53,71 @@ class GateFundingVenue:
         return _decimal(rows[0]["available"])
 
     def flat_equity(self) -> Decimal | None:
-        root = "/futures/usdt"
-        orders = self.api._private_request("GET", f"{root}/orders", params={"status": "open", "limit": 1})
-        positions = self.api._private_request("GET", f"{root}/positions", params={"holding": "true", "limit": 1})
-        if not isinstance(orders, list) or not isinstance(positions, list):
-            raise ValueError("Cannot verify Gate USDT futures flatness")
-        if orders or positions:
+        if not futures_is_flat(self.api):
             return None
         return _decimal(self.api.get_futures_account()["total"])
+
+    def exposure_matches(self, orders: dict[str, Decimal], positions: dict[str, Decimal]) -> bool:
+        root = "/futures/usdt"
+
+        def pages(endpoint, **filters):
+            limit, offset = 100, 0
+            while True:
+                page = self.api._private_request(
+                    "GET", f"{root}/{endpoint}", params={**filters, "limit": limit, "offset": offset},
+                )
+                if not isinstance(page, list):
+                    raise ValueError(f"Invalid Gate {endpoint} reconciliation response")
+                yield from page
+                if len(page) < limit:
+                    return
+                offset += len(page)
+
+        current_orders = {}
+        for row in pages("orders", status="open"):
+            order_id = str(row["id"])
+            if row["contract"] != self.api.cfg.gate_contract or order_id in current_orders:
+                return False
+            current_orders[order_id] = abs(Decimal(str(row["left"])))
+        current_positions = {}
+        for row in pages("positions", holding="true"):
+            size = Decimal(str(row["size"]))
+            if not size:
+                continue
+            mode = row["mode"]
+            if (row["contract"] != self.api.cfg.gate_contract or mode in current_positions
+                    or not ((mode == "dual_long" and size > 0) or (mode == "dual_short" and size < 0))):
+                return False
+            current_positions[mode] = abs(size)
+        if current_orders != orders or current_positions != positions:
+            return False
+        account = self.api.get_futures_account()
+        marked = Decimal(str(account["total"])) + Decimal(str(account["unrealised_pnl"]))
+        return marked.is_finite() and marked > 0
 
     @staticmethod
     def _direction(transfer: Transfer) -> tuple[str, str]:
         return ("futures", "spot") if transfer.to_pool > 0 else ("spot", "futures")
 
-    def submit_transfer(self, transfer: Transfer) -> str | None:
-        source, destination = self._direction(transfer)
+    def check_transfer(self, transfer: Transfer) -> None:
+        source, _ = self._direction(transfer)
         ordered_amount = abs(transfer.to_pool)
         if not ordered_amount or transfer.spot_before is None or transfer.tx_id is not None:
             raise ValueError("Expected an unsent, nonzero transfer with a spot balance snapshot")
-        if self.flat_equity() != transfer.base + transfer.to_pool or self.available_spot() != transfer.spot_before:
+        if ((not transfer.with_exposure and self.flat_equity() != transfer.base + transfer.to_pool)
+                or self.available_spot() != transfer.spot_before):
             raise RuntimeError("Gate balances or exposure changed before funding submission")
         available = (_decimal(self.api.get_futures_account()["available"])
                      if source == "futures" else transfer.spot_before)
         if available < ordered_amount:
             raise RuntimeError(f"Gate {source} has insufficient available USDT for the full transfer")
+
+    def submit_transfer(self, transfer: Transfer) -> str | None:
+        source, destination = self._direction(transfer)
         response = self.api._private_request(
             "POST", "/wallet/transfers",
             json_body={"currency": "USDT", "from": source, "to": destination, "settle": "usdt",
-                       "amount": format(ordered_amount, "f"), "client_order_id": transfer.id},
+                       "amount": format(abs(transfer.to_pool), "f"), "client_order_id": transfer.id},
         )
         tx_id = str(response.get("tx_id")) if isinstance(response, dict) else ""
         return tx_id if re.fullmatch(r"[0-9]+", tx_id) else None
@@ -109,6 +155,5 @@ class GateFundingVenue:
 
     def _balances_match(self, transfer: Transfer) -> bool:
         spot = self.available_spot()
-        futures = self.flat_equity()
         return (transfer.spot_before is not None and spot == transfer.spot_before + transfer.to_pool
-                and futures == transfer.base)
+                and (transfer.with_exposure or self.flat_equity() == transfer.base))

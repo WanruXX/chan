@@ -6,23 +6,28 @@ from types import SimpleNamespace
 
 import torch
 import pytest
+
+
+def _sizing(*fractions):
+    weights = torch.tensor([fractions], dtype=torch.float64) / .4
+    return dict(long_window=(None,), in_depth=torch.full(weights.shape, 2),
+                a_band=torch.full(weights.shape, -1), a_margin_weight=torch.zeros_like(weights),
+                b_margin_weight=weights)
 from requests import HTTPError, Response, Timeout
 
 from chan import static_cell_demo
-from chan.static_cell_demo import DEMO_HOST, LIVE_HOST, StaticCellExecutor, _load_history
+from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor, _load_history
 
 
-@pytest.mark.parametrize(("live", "host", "key", "secret"), [
-    (False, DEMO_HOST, "GATE_DEMO_API_KEY", "GATE_DEMO_API_SECRET"),
-    (True, LIVE_HOST, "GATE_API_KEY", "GATE_API_SECRET"),
-])
 @pytest.mark.parametrize("long_size,short_size", [("1", "0"), ("0", "-1")])
 def test_static_cell_startup_selects_credentials_and_refuses_existing_positions(
-    monkeypatch, tmp_path, live, host, key, secret, long_size, short_size,
+    monkeypatch, tmp_path, long_size, short_size,
 ):
     class Gate:
         def __init__(self, cfg, *, logger, decimal_sizes):
-            assert (cfg.gate_host, cfg.gate_api_key_env, cfg.gate_api_secret_env) == (host, key, secret)
+            assert (cfg.gate_host, cfg.gate_api_key_env, cfg.gate_api_secret_env) == (
+                DEMO_HOST, "GATE_DEMO_API_KEY", "GATE_DEMO_API_SECRET",
+            )
             assert decimal_sizes
             self.cfg = cfg
 
@@ -41,15 +46,16 @@ def test_static_cell_startup_selects_credentials_and_refuses_existing_positions(
     monkeypatch.setattr(static_cell_demo, "setup_runtime_logger", lambda cfg, name: logging.getLogger(name))
     monkeypatch.setattr(static_cell_demo, "load_static_cell_model", loaded.append)
     with pytest.raises(RuntimeError, match="Start with no open ETH_USDT"):
-        static_cell_demo.run_static_cell(model_path, live=live)
+        static_cell_demo.run_static_cell(model_path)
     assert loaded == [model_path]
 
 
 @pytest.mark.parametrize("direction", [1, -1])
 def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path, caplog, direction):
     class Policy:
-        def policy_update_t1(self, plan, close, filled):
+        def policy_update_t1(self, plan, close, filled, *, k5_overlay_on_time):
             side = 1 if plan["is_long"][0] else -1
+            assert not k5_overlay_on_time.any()
             assert close[filled].tolist() == [99 if side == direction else 95]
             return {"post_exit": filled, "exit_price": close + 2 * side}
 
@@ -105,20 +111,22 @@ def test_demo_quotes_real_partial_fill_and_closes_only_remainder_at_t3(tmp_path,
         "is_long": torch.tensor([direction > 0]),
         "active": torch.tensor([[True, False, False, False]]),
         "entry_price": torch.tensor([[98., 0, 0, 0]]),
-        "margin": torch.tensor([[0.5, 0, 0, 0]]),
+        **_sizing(.5, 0, 0, 0),
     }
+    if direction < 0:
+        plan["long_window"] = (SimpleNamespace(cycle=1),)
     executor.enter(60, plan)
     assert gate.submitted == [(5 * direction, 98, False)]
     gate.orders[1]["left"] = 2
     executor.poll()
     assert len(gate.submitted) == 1
-    executor.on_bar(120, 99, crossed=True)
+    executor.on_bar(120, 99, crossed=True, closed_k5_cycle=1)
     assert gate.orders[1]["status"] == "finished"
     assert gate.submitted[-1] == (-3 * direction, 99 + 2 * direction, True)
 
     # A new opposite entry fills while the original leg still has a resting exit.
     executor.enter(120, {**plan, "is_long": torch.tensor([direction < 0]),
-                         "margin": torch.tensor([[0.375, 0, 0, 0]])})
+                         **_sizing(.375, 0, 0, 0)})
     assert gate.submitted[-1] == (-3 * direction, 98, False)
     gate.orders[3]["left"] = 1
     executor.poll()
@@ -176,7 +184,7 @@ def test_rejected_post_only_take_profit_tries_market_exit(caplog, label, directi
         def get_contract_order_trades(self, order_id):
             return [dict(id="entry-trade", size=2 * direction, create_time=121, price="100")]
 
-    def update(plan, close, filled):
+    def update(plan, close, filled, *, k5_overlay_on_time):
         return {"post_exit": filled, "exit_price": close + direction}
 
     submissions = []
@@ -186,7 +194,7 @@ def test_rejected_post_only_take_profit_tries_market_exit(caplog, label, directi
         "is_long": torch.tensor([direction > 0]),
         "active": torch.tensor([[True]]),
         "entry_price": torch.tensor([[100.]]),
-        "margin": torch.tensor([[0.25]]),
+        **_sizing(.25),
     })
     runner.poll()
     runner.on_bar(120, 100, crossed=True)
@@ -254,10 +262,10 @@ def test_slot_error_closes_only_confirmed_remainder_without_stopping_other_slots
             "is_long": torch.tensor([long]),
             "active": torch.tensor([[True]]),
             "entry_price": torch.tensor([[100.]]),
-            "margin": torch.tensor([[0.25]]),
+            **_sizing(.25),
         }
 
-    def update(plan, close, filled):
+    def update(plan, close, filled, *, k5_overlay_on_time):
         return {"post_exit": filled, "exit_price": close + (1 if plan["is_long"][0] else -1)}
 
     submissions, orders, cancellations = [], {}, []
@@ -361,8 +369,8 @@ def test_incomplete_fill_logs_immediately_then_every_five_minutes_per_order(monk
     assert warned_orders() == [1, 2, 1, 2]
 
 
-@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3", "milestone", "model_update"])
-def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_path, reason):
+@pytest.mark.parametrize("reason", ["max_hold_len", "shutdown", "t3", "k5"])
+def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, reason):
     class Gate:
         cfg = SimpleNamespace(gate_host=DEMO_HOST, gate_leverage=1, max_hold_len=5,
                               gate_account_balance_field="total")
@@ -394,7 +402,7 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
     now = 100.0
     monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(monotonic=lambda: now))
     caplog.set_level(logging.INFO)
-    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled: {
+    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled, **kwargs: {
         "post_exit": filled, "exit_price": close + 1,
     })
     runner = StaticCellExecutor(Gate(), policy, logging.getLogger(__name__))
@@ -402,7 +410,7 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
         "is_long": torch.tensor([True]),
         "active": torch.tensor([[True]]),
         "entry_price": torch.tensor([[100.]]),
-        "margin": torch.tensor([[0.375]]),
+        **(_sizing(.375) | {"long_window": (SimpleNamespace(cycle=0) if reason == "k5" else None,)}),
     })
     now = 160.0
     orders[0]["left"] = 1  # Two of three entry contracts filled.
@@ -418,24 +426,13 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
         runner.request_shutdown()
     elif reason == "max_hold_len":
         now = 400.0
+    elif reason == "k5":
+        runner.on_bar(180, 99, crossed=True)
+        runner.on_bar(240, 98, crossed=True)
+        assert cancelled == [1] and len(orders) == 2  # Native t3 cannot close the overlay.
+        runner.on_bar(300, 98, crossed=False, closed_k5_cycle=0)
     else:
-        if reason == "model_update":
-            runner.model_update_paused = runner.model_update_draining = True
-            runner.enter(120, {})
-        elif reason == "milestone":
-            from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
-
-            env = tmp_path / ".env"
-            env.touch()
-            runner.milestone = LiveMilestone(
-                MilestoneState.initial(Decimal(250)), MilestoneStore(env),
-                SimpleNamespace(flat_equity=lambda: None), runner.logger,
-            )
-            runner.on_bar(120, 100, crossed=False)
-            assert runner.milestone.paused
-            runner.enter(120, {})  # A paused runner must not inspect or post an entry plan.
-        else:
-            runner.scheduled_stop = True
+        runner.scheduled_stop = True
         runner.poll()
         assert cancelled == [1]  # The entry remainder is cancelled; the existing TP is untouched.
         assert len(orders) == 2  # Scheduling itself never sends a market close.
@@ -444,50 +441,136 @@ def test_forced_exit_closes_remainder_without_a_cross(monkeypatch, caplog, tmp_p
     runner.poll()
     assert cancelled == [1, 2]
     assert (orders[2]["size"], orders[2]["price"], orders[2]["reduce_only"]) == (-1, 0, True)
-    exit_reason = "t3" if reason in {"milestone", "model_update"} else reason
+    exit_reason = "t3" if reason == "k5" else reason
     assert f"exit_filled reason={exit_reason}" in caplog.text
     assert not runner.signals
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_model_update_persists_only_after_warmup_and_entry_reconciliation(tmp_path, monkeypatch, valid):
+def test_k5_cross_fill_has_no_maker_interval_and_later_lot_uses_k1():
+    orders, submitted, fills, routing = {}, [], [], []
+
+    def submit(size, price, text, *, reduce_only):
+        order = dict(id=len(orders) + 1, size=size, left=abs(size) if price else 0,
+                     status="open" if price else "finished")
+        orders[order["id"]] = order
+        submitted.append((size, price, reduce_only))
+        return order.copy()
+
+    def cancel(order_id):
+        orders[order_id]["status"] = "finished"
+        return orders[order_id].copy()
+
+    def update(plan, close, filled, *, k5_overlay_on_time):
+        routing.append(bool(k5_overlay_on_time[filled].item()))
+        return dict(post_exit=filled, exit_price=close + 1)
+
+    gate = SimpleNamespace(
+        cfg=SimpleNamespace(gate_host=DEMO_HOST, max_hold_len=180, gate_leverage=1,
+                            gate_account_balance_field="total"),
+        get_futures_account=lambda: dict(total="1000", available="1000", position_mode="dual"),
+        _get_contract_spec=lambda: dict(order_price_round="1", order_size_min="1",
+                                        order_size_max="100", quanto_multiplier="1"),
+        submit_static_cell_order=submit, cancel_futures_order=cancel,
+        get_futures_order=lambda order_id: orders[order_id].copy(),
+        get_contract_order_trades=lambda order_id: fills,
+    )
+    runner = StaticCellExecutor(gate, SimpleNamespace(policy_update_t1=update), logging.getLogger(__name__))
+    runner.enter(180, {
+        "is_long": torch.tensor([True]), "active": torch.tensor([[True]]),
+        "entry_price": torch.tensor([[100.]]), **(_sizing(.375) | {"long_window": (SimpleNamespace(cycle=1),)}),
+    })
+    fills.append(dict(id=1, size="1", create_time=241, price="100"))
+    orders[1]["left"] -= 1
+    runner.poll()
+    runner.on_bar(240, 100, crossed=False, closed_k5_cycle=1)
+    assert submitted == [(3, 100, False), (-1, 0, True)]
+    assert routing == []
+    assert orders[1]["status"] == "open"  # k5 t2 does not cancel the k1 entry.
+
+    fills.append(dict(id=2, size="1", create_time=301, price="100"))
+    orders[1]["left"] -= 1
+    runner.poll()
+    runner.on_bar(300, 101, crossed=True)
+    assert routing == [False]
+    assert submitted[-1] == (-1, 102, True)
+    assert orders[1]["status"] == "finished"
+    runner.on_bar(360, 99, crossed=True)
+    assert submitted[-1] == (-1, 0, True)
+    assert not runner.signals
+
+
+@pytest.mark.parametrize("failure", [None, "warmup", "persist"])
+def test_model_update_waits_for_natural_flatness_and_persists_only_at_activation(tmp_path, monkeypatch, failure):
     from chan.config.runtime import configured_model, save_model
 
-    model_path = tmp_path / "replacement.pkl"
+    model_path = tmp_path / "replacement model.pkl"
     model_path.touch()
-    config_path = tmp_path / "chan-runtime.yaml"
+    config_path = tmp_path / ".env"
+    original = b"# active\r\nCHAN_MODEL_PATH=old.pkl\r\nCHAN_V2_MILESTONE_STATE={}\r\n"
+    config_path.write_bytes(original)
     old, new = object(), object()
     fetched = []
     stream = SimpleNamespace(append=lambda index, _: fetched.append(index))
-    orders = [{"reduce_only": False}]
+    orders, positions = [{"reduce_only": True}], [{"size": "1"}]
+    now = 123
     runner = SimpleNamespace(
-        model=old, signals={}, model_update_paused=False, model_update_draining=False,
-        api=SimpleNamespace(cfg=object(), get_open_contract_orders=lambda: orders),
+        model=old, signals={60: object()}, model_update_paused=False,
+        api=SimpleNamespace(cfg=SimpleNamespace(gate_settle="usdt"), _private_request=(
+            lambda method, path, **kwargs: orders if path.endswith("/orders") else positions
+        )),
     )
     update = static_cell_demo._ModelUpdate(runner, logging.getLogger(__name__))
     future = Future()
     monkeypatch.setattr(update.worker, "submit", lambda *args: future)
-    monkeypatch.setattr(static_cell_demo, "save_model", lambda path: save_model(path, config_path))
+    monkeypatch.setattr(static_cell_demo.time, "time", lambda: now)
+
+    def persist(path):
+        assert runner.model_update_paused and runner.model is old
+        if failure == "persist":
+            raise OSError("disk write failed")
+        save_model(path, config_path)
+
+    monkeypatch.setattr(static_cell_demo, "save_model", persist)
     update.queue(model_path, 120)
-    assert runner.model_update_paused and not runner.model_update_draining
-    update.append(2, torch.tensor([1.]))
-    assert update.step() is None
-    if not valid:
+    assert not runner.model_update_paused
+    assert config_path.read_bytes() == original
+    assert update.step(120) is None
+    if failure == "warmup":
         future.set_exception(ValueError("invalid bundle"))
-        assert update.step() is None
+        assert update.step(120) is None
         assert runner.model is old and not runner.model_update_paused
-        assert not config_path.exists()
+        assert config_path.read_bytes() == original
         return
     future.set_result((new, stream))
-    assert update.step() is None
-    assert runner.model_update_draining
-    assert runner.model is old and not config_path.exists()
-    orders[0]["reduce_only"] = True
-    update.next_verify = 0
-    assert update.step() is stream
+    assert update.step(120) is None
+    assert not runner.model_update_paused and runner.model is old
+    runner.signals.clear()
+    assert update.step(120) is None  # Even a reduce-only order prevents switching.
+    orders.clear()
+    assert update.step(120) is None  # A position without orders also prevents switching.
+    positions.clear()
+    verify = runner.api._private_request
+
+    def crosses_boundary(method, path, **kwargs):
+        nonlocal now
+        now = 180
+        return verify(method, path, **kwargs)
+
+    runner.api._private_request = crosses_boundary
+    assert update.step(120) is None  # Flatness arrived after the minute rolled over.
+    runner.api._private_request = verify
+    assert update.step(120) is None  # Wait for the old model to process the new close.
+    update.append(2, torch.tensor([1.]))
+    now = 183
+    assert update.step(180) is (None if failure else stream)
     assert fetched == [2]
+    if failure:
+        assert runner.model is old and not runner.model_update_paused
+        assert config_path.read_bytes() == original
+        return
     assert runner.model is new and not runner.model_update_paused
     assert configured_model(config_path) == model_path
+    assert config_path.read_bytes().split(b"\r\n")[2:] == original.split(b"\r\n")[2:]
 
 
 def test_update_cli_checks_path_before_contacting_runner(tmp_path, monkeypatch):
@@ -511,11 +594,14 @@ def test_update_cli_checks_path_before_contacting_runner(tmp_path, monkeypatch):
     ("demo", ["--static-cell-live"], True),
     ("live", ["--static-cell-demo"], False),
 ])
-def test_main_starts_static_cell_policy(monkeypatch, env, args, live):
-    from pathlib import Path
-
+def test_main_starts_static_cell_policy(monkeypatch, tmp_path, env, args, live):
     import main
 
+    monkeypatch.chdir(tmp_path)
+    model = tmp_path / "current model.pkl"
+    model.touch()
+    (tmp_path / ".env").write_text(f"CHAN_MODEL_PATH='{model.name}'\n", encoding="utf-8")
+    monkeypatch.setenv("CHAN_MODEL_PATH", "stale service environment.pkl")
     if env is None:
         monkeypatch.delenv("CHAN_GATE_ENV", raising=False)
     else:
@@ -528,7 +614,18 @@ def test_main_starts_static_cell_policy(monkeypatch, env, args, live):
 
     monkeypatch.setattr(main, "run_static_cell", run)
     assert main.main(args) == 0
-    assert calls == [(Path("chan", "models", "ETH_policy_v2.pkl"), live)]
+    assert calls == [(model.relative_to(tmp_path), live)]
+
+
+def test_main_requires_model_path_in_dotenv(monkeypatch, tmp_path, capsys):
+    import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").touch()
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--static-cell-demo"])
+    assert exc.value.code == 2
+    assert "CHAN_MODEL_PATH" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("available,safe,attempted", [
@@ -609,7 +706,7 @@ def test_demo_caps_combined_margin_not_slot_count():
             "is_long": torch.tensor([long]),
             "active": torch.tensor([[True] * len(margins) + [False] * (4 - len(margins))]),
             "entry_price": torch.full((1, 4), 10.),
-            "margin": torch.tensor([list(margins) + [0.] * (4 - len(margins))]),
+            **_sizing(*margins, *([0.] * (4 - len(margins)))),
         }
 
     gate = Gate()
@@ -621,13 +718,13 @@ def test_demo_caps_combined_margin_not_slot_count():
     gate.orders[1]["left"] = 0  # Fills confirmed before trade timestamps arrive.
     gate.orders[1]["status"] = "finished"
     executor.poll()
-    executor.enter(180, plan(0.225, 0.015625, long=False))
-    assert [order["size"] for order in gate.orders] == [6] * 8 + [-22]  # 700 of 1,000
+    executor.enter(180, plan(0.24, 0.015625, long=False))
+    assert [order["size"] for order in gate.orders] == [6] * 8 + [-24]  # 740 of 1,000 reserved
 
     gate.orders[0]["status"] = "finished"  # Cancels the two waiting contracts only.
     executor.poll()
-    executor.enter(240, plan(0.03125, 0.0234375))
-    assert [order["size"] for order in gate.orders] == [6] * 8 + [-22, 2]
+    executor.enter(240, plan(0.028, 0.0234375))
+    assert [order["size"] for order in gate.orders] == [6] * 8 + [-24, 2]
 
 
 @pytest.mark.parametrize("mode", ["single", "split", "dual_plus"])
@@ -675,7 +772,7 @@ def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
 
     monkeypatch.setattr(api.session, "get", get)
     monkeypatch.setattr(api.session, "request", request)
-    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled: {
+    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled, **kwargs: {
         "post_exit": filled, "exit_price": close + 1,
     })
     runner = StaticCellExecutor(api, policy, logging.getLogger(__name__))
@@ -683,7 +780,7 @@ def test_fractional_fills_are_all_quoted_and_reconciled(monkeypatch):
         "is_long": torch.tensor([True]),
         "active": torch.tensor([[True]]),
         "entry_price": torch.tensor([[10.]]),
-        "margin": torch.tensor([[0.4765625]]),
+        **_sizing(.4765625),
     })
     runner.poll()
     runner.poll()  # The same entry fills must not be counted twice.

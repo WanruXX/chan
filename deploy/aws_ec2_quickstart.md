@@ -76,36 +76,29 @@ chmod +x setup_ec2_ubuntu.sh
 ./setup_ec2_ubuntu.sh
 ```
 
-Then create the runtime environment file:
+Create or edit the runtime environment file as the service user. Keep it
+private and writable by `ubuntu` (mode `0600`), and preserve any existing
+`CHAN_V2_MILESTONE_STATE` line:
 
-```bash
-sudo tee /opt/chan/.env > /dev/null <<'EOF'
+```dotenv
 GATE_API_KEY=your_live_key
 GATE_API_SECRET=your_live_secret
 CHAN_GATE_ENV=live
-EOF
-```
-
-Then start and inspect the service:
-
-```bash
-sudo systemctl start chan-live-trader
-sudo systemctl status chan-live-trader --no-pager
-sudo journalctl -u chan-live-trader -f
+CHAN_MODEL_PATH=/opt/chan/chan/models/ETH_policy_v2.pkl
+CHAN_V2_INITIAL_BASE_USDT=1000
+CHAN_V2_INITIAL_POOL_USDT=4000
 ```
 
 ### Running the static-cell policy
 
-On a fresh instance, use the installed service unit; no migration drop-in or
-V1 model is needed. The default model is V2, which is currently offline-only.
-**Do not start the production service until live V2 support is enabled.**
-
-Deploy Chan and its Jiushu submodule. Before enabling live trading, set
-`GATE_API_KEY` and `GATE_API_SECRET` in
-`/opt/chan/.env` and restrict access to that file. Use a dedicated
-account in standard Hedge mode (not One-Way or Hedge Split), with no existing
-ETH_USDT positions or open orders on either side.
-Stop any other process trading that contract on the same account.
+The installer installs the service unit without enabling or starting it.
+Deploy this Chan revision, its Jiushu submodule, and the trusted V2 model.
+Use a dedicated Gate account in standard Hedge mode (not One-Way or Hedge
+Split). On every start, the entire USDT futures account must have no open
+orders or positions. Do not run another trader against it. Before the
+first start, verify that the flat futures balance equals the configured
+base and that available spot USDT covers the configured virtual pool.
+Chan does not transfer funds on first start.
 
 `OOMScoreAdjust=-250` makes Chan less likely to be selected by the kernel's
 OOM killer; it does not reserve memory or prevent an OOM kill. Chan checks
@@ -116,8 +109,10 @@ history; it cannot free the model's baseline memory or replace RAM headroom.
 After starting the service, verify the setting with
 `cat /proc/$(systemctl show -p MainPID --value chan-live-trader)/oom_score_adj`.
 
-Once live V2 is enabled and Gate confirms the account is flat with no open
-ETH_USDT orders, reload and start the service. This **trades real funds**:
+When ready to supervise the run, add `CHAN_V2_ENABLE_LIVE=1` to
+`/opt/chan/.env`, reload and start the service. This **trades real funds and
+automatically transfers funds at milestones**. Keep the service disabled
+at boot so a restart is always deliberate:
 
 ```bash
 sudo systemctl daemon-reload
@@ -128,19 +123,32 @@ sudo tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 
 Re-run the `tail` command at the start of a new UTC month to follow the new file.
 
+At a milestone Chan keeps existing entries, positions, and exits. New posts
+pause until the full transfer and live orders and positions are reconciled.
+If Gate cannot release enough available collateral or the transfer result is
+uncertain, check the runtime log and Gate. Do not retry the transfer blindly.
+The heartbeat stays quiet while funding is unresolved so prolonged pauses alert.
+
+After a crash, check Gate directly. Cancel resting orders, close both Hedge
+legs, and check any unresolved funding transfer before restarting. Keep the
+saved checkpoint; Chan continues toward the same target using the realized
+futures balance rather than resetting to the initial balance. After suspected
+liquidation, do not restart or top up until you have reconciled the exchange
+and virtual pool: this launch does not automate liquidation recovery.
+
 #### Healthchecks.io heartbeat
 
 Set `CHAN_HEARTBEAT_URL` in the server's `/opt/chan/.env` to your private
 Healthchecks.io ping URL before starting Chan. The live runner pings after
-warmup when it has fresh completed candles, then hourly. Delivery runs off
+warmup when it has fresh completed candles, then every 15 minutes. Delivery runs off
 the trading loop; failed requests are retried after one minute. Demo and
 offline runs do not ping.
 
-With a **1-hour period** and **15-minute grace**, Healthchecks.io alerts
-about **75 minutes after the last successful ping**, not 15 minutes after
-a crash. For quicker detection, use a shorter period and configure Chan
-to ping at that cadence as well. A deliberate shutdown also stops pings;
-pause the check in Healthchecks.io during planned downtime.
+In the Healthchecks.io dashboard, set the check's **Period** to **15 minutes**
+and **Grace Time** to **5 minutes**. Healthchecks.io alerts about **20 minutes
+after the last successful ping**, not necessarily 20 minutes after a crash.
+A deliberate shutdown also stops pings; pause the check in Healthchecks.io
+during planned downtime.
 
 For routine shutdown or before deploying updates, run from an SSH terminal:
 
@@ -204,4 +212,4 @@ sudo systemctl is-active chan-live-trader
 sudo systemctl status chan-live-trader --no-pager
 ```
 
-You want `enabled` and `active`.
+During a supervised live run these should report `disabled` and `active`.

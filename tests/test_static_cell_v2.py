@@ -7,7 +7,7 @@ from chan.static_cell_v2_replay import StaticCellV2Replay
 from chan.static_cell_stream import SignalInputs
 from chan.static_cell_v2_stream import StaticCellV2Stream, V2Bar, _K5State
 from common.data_config import KCol
-from policy.policy_v2 import K5AWindow, K5PostingState, ProductionStaticCellV2
+from policy.policy_v2 import K5AWindow, K5PostingState
 
 
 def _candle(low, high, close, *, open_=100., volume=1.):
@@ -129,29 +129,54 @@ def test_admission_uses_old_cap_on_milestone_and_preserves_reservation():
 def test_refill_after_liquidation_keeps_stage_and_reports_negative_pool():
     ledger = StaticCellV2Replay(_Policy(), 1000)
     ledger.pool = 500
-    ledger.on_bar(1437, _candle(100, 102, 101), _bar(86280), _plan())
-    ledger.on_bar(1438, _candle(88, 102, 90), _bar(86340), _plan())
-    assert ledger.liquidations == [86340]
+    plan = _plan(count=2)
+    plan["b_margin_weight"].fill_(.5)
+    plan["entry_price"][0, 1] = 87.
+    ledger.on_bar(1436, _candle(100, 102, 101), _bar(86220), plan)
+    ledger.on_bar(1437, _candle(88, 102, 90), _bar(86280), _plan())
+    assert ledger.liquidations == [86280]
     assert ledger.equity == 0
-    assert len(ledger.slots) == 1
-    ledger.on_bar(1439, _candle(88, 102, 90), _bar(86400), _plan())
-    assert ledger.refills == [(86400, 1000)]
+    assert [slot.status for slot in ledger.slots] == ["liquidated", "cancelled"]
+    assert not ledger.active
+    ledger.on_bar(1438, _candle(88, 102, 90), _bar(86340), _plan())
+    assert ledger.refills == [(86340, 1000)]
     assert ledger.minimum_pool == -500
     assert ledger.equity == 1000
     assert ledger.target == 8000
-    assert len(ledger.slots) == 1
+    assert len(ledger.slots) == 2
+    ledger.on_bar(1439, _candle(88, 102, 90), _bar(86400), _plan())
+    assert len(ledger.slots) == 3
 
 
-def test_v2_gate_guard_runs_before_exchange_setup(monkeypatch, tmp_path):
-    class UnvalidatedBundle(ProductionStaticCellV2):
-        def __init__(self):
-            pass
+def test_milestone_carries_open_maker_and_pending_reservation_over_new_cap():
+    ledger = StaticCellV2Replay(_Policy(), 1000)
+    window = K5AWindow(30, 0, 6, 40, 1., True, 45)
+    ledger.on_bar(1, _candle(100, 102, 101), _bar(60), _plan(window=window))
+    ledger.on_bar(2, _candle(99, 102, 101), _bar(120), _plan())
+    opened, pending = ledger.active
+    ledger.cash = 3800
+    ledger.on_bar(3, _candle(101, 102, 101), _bar(180), _plan(count=2))
+    assert ledger.milestones == [(180, 8000, 12800)]
+    assert ledger.pool == 6400 and ledger.base == ledger.equity == 1600
+    assert ledger.active[:2] == [opened, pending]
+    assert [s.margin for s in ledger.active] == [400] * 4
+    assert [s.quantity for s in ledger.active] == [200] * 4
+    assert opened.exit_quote == 103 and opened.cycle == 0 and opened.overlay
+    ledger.on_bar(4, _candle(101, 102, 101), _bar(240), _plan())
+    assert ledger.budget_rejections == [(4, (4, 0))]
+    assert len(ledger.active) == 4
+    ledger.on_bar(5, _candle(101, 103, 102), _bar(300, cycle=0))
+    assert (opened.status, opened.exit, opened.exit_price) == ("maker", 300, 103)
 
-    def unexpected_api(*args, **kwargs):
-        pytest.fail("V2 must not initialize Gate before live parity is verified")
 
-    monkeypatch.setattr(static_cell_demo, "load_static_cell_model", lambda path: UnvalidatedBundle())
-    monkeypatch.setattr(static_cell_demo, "setup_runtime_logger", lambda *args, **kwargs: None)
-    monkeypatch.setattr(static_cell_demo, "GateIoFuturesRestApi", unexpected_api)
-    with pytest.raises(RuntimeError, match="Gate execution for policy V2 is disabled"):
+def test_v2_requires_production_opt_in_before_exchange_setup(monkeypatch, tmp_path):
+    def unexpected_startup(*args, **kwargs):
+        pytest.fail("Production must not load a model or initialize Gate without opt-in")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CHAN_V2_ENABLE_LIVE", raising=False)
+    (tmp_path / ".env").touch()
+    monkeypatch.setattr(static_cell_demo, "load_static_cell_model", unexpected_startup)
+    monkeypatch.setattr(static_cell_demo, "GateIoFuturesRestApi", unexpected_startup)
+    with pytest.raises(RuntimeError, match="CHAN_V2_ENABLE_LIVE=1"):
         static_cell_demo.run_static_cell(tmp_path / "v2.pkl", live=True)

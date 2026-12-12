@@ -1,50 +1,10 @@
 import json
-import pickle
 from pathlib import Path
 
 import pytest
 import torch
 
 from chan.static_cell_executor import StaticCellExecutor
-
-
-def test_static_cell_executor_matches_jiushu_candle_replay():
-    root = Path(__file__).resolve().parents[1]
-    directory = root / "scripts" / "executor_sample"
-    model_path = root / "chan" / "models" / "ETH_policy_v1.pkl"
-    if not all(path.is_file() for path in (directory / "klines.json", directory / "executor_sample.pkl", model_path)):
-        pytest.skip("Requires the trusted ETH policy and Jiushu executor sample")
-
-    from scripts.static_cell_replay import verify_replay
-
-    _, scored, slots = verify_replay(directory, model_path)
-    assert scored > 0 and slots > 0
-
-    from chan.config.settings import Config
-    from chan.models.model_loader import load_static_cell_model
-    from chan.static_cell_candles import decode_candles
-    from chan.static_cell_stream import StaticCellStream
-
-    with (directory / "executor_sample.pkl").open("rb") as stream:
-        fixture = pickle.load(stream)
-    row = int(fixture["decisions"]["signal_index"][0])
-    start = fixture["candle_start_id"]
-    signal_id = int(fixture["signals"]["native_id"][row])
-    candles = json.loads((directory / "klines.json").read_text())[:signal_id + 1 - start]
-    market = decode_candles(candles, fixture["timestamp_origin"], start, signal_id + 1)
-    model = load_static_cell_model(model_path)
-    stream = StaticCellStream(model, Config())
-    signal = None
-    for bar, candle in enumerate(market, start):
-        _, signal = stream.append(bar, candle)
-    assert signal is not None and signal.ready
-    features = signal.features
-    assert int(features["curr_ids"][-1]) == signal_id
-    torch.testing.assert_close(features["raw"]["curr_self"][-1],
-                               torch.as_tensor(fixture["features"]["raw"]["curr_self"][row]))
-    torch.testing.assert_close(features["ex_surprise_context"][-1],
-                               torch.as_tensor(fixture["features"]["ex_surprise_context"][row]),
-                               atol=2e-6, rtol=2e-5)
 
 
 def test_early_history_trim_preserves_live_features():
@@ -54,8 +14,8 @@ def test_early_history_trim_preserves_live_features():
     from chan.static_cell_stream import HISTORY_RETAIN_BARS, StaticCellStream
 
     root = Path(__file__).resolve().parents[1]
-    candles_path = root / "scripts" / "executor_sample" / "klines.json"
-    model_path = root / "chan" / "models" / "ETH_policy_v1.pkl"
+    candles_path = root / "scripts" / "executor_fixture" / "klines.json"
+    model_path = root / "chan" / "models" / "ETH_policy_v2.pkl"
     if not candles_path.is_file() or not model_path.is_file():
         pytest.skip("Requires the trusted ETH policy and candle fixture")
 
@@ -63,7 +23,7 @@ def test_early_history_trim_preserves_live_features():
     candles = json.loads(candles_path.read_text())[:boundary + 120]
     start = (candles[0]["t"] - TIMESTAMP_ORIGIN) // 60
     market = decode_candles(candles, TIMESTAMP_ORIGIN, start, start + len(candles))
-    model = load_static_cell_model(model_path)
+    model = load_static_cell_model(model_path).k1
     reference = StaticCellStream(model, Config())
     trimmed = StaticCellStream(model, Config())
     compared = 0

@@ -5,8 +5,8 @@ import os
 import sys
 from pathlib import Path
 
-from chan.config.settings import Config
 from chan.config.runtime import configured_model
+from chan.gateio_api import _load_dotenv_if_present
 from chan.shutdown_control import SOCKET_PATH, request_model_update, request_shutdown
 from chan.static_cell_demo import run_static_cell
 
@@ -24,19 +24,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--static-cell-demo", action="store_true", help="Run on Gate.io testnet")
-    mode.add_argument("--static-cell-live", action="store_true", help="Trade real funds on Gate.io")
+    mode.add_argument("--static-cell-live", action="store_true", help="Supervised Gate.io production (requires opt-in)")
     mode.add_argument("--shutdown", action="store_true", help="Request a clean shutdown of the systemd runner")
     mode.add_argument("--resume", action="store_true", help="Cancel a scheduled stop and resume new entries")
     parser.add_argument("--shutdown-socket", type=Path, help="Local socket for the running service's shutdown control")
-    parser.add_argument("--model", type=Path,
-                        help="Trusted static-cell policy pickle")
     args = parser.parse_args(argv)
     if args.shutdown or args.resume:
         return request_shutdown(args.shutdown_socket or SOCKET_PATH, resume=args.resume)
     try:
-        saved_model = configured_model()
-        model = ((saved_model or args.model) if args.shutdown_socket else (args.model or saved_model))
-        model = model or Path(Config().model_pickle_path)
+        model = configured_model()
+        if not model.is_file():
+            raise ValueError(f"Configured model is not a file: {model}")
+        _load_dotenv_if_present()
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if args.static_cell_demo or args.static_cell_live:

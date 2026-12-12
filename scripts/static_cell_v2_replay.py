@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from chan.config.settings import Config
+from chan.config.runtime import configured_model
 from chan.gateio_api import _load_dotenv_if_present
 from chan.models.model_loader import load_static_cell_model
 from chan.static_cell_candles import DAY, decode_candles
@@ -20,7 +21,7 @@ from chan.static_cell_v2_replay import StaticCellV2Replay
 from chan.static_cell_v2_stream import StaticCellV2Stream
 from common.data_config import KCol
 from policy.policy_v2 import ProductionStaticCellV2
-from scripts.static_cell_replay import _advance, _check, _check_outcomes, _take
+from scripts._replay_checks import _advance, _check, _check_outcomes, _take
 
 
 @torch.inference_mode()
@@ -131,11 +132,15 @@ def replay(directory: Path, model_path: Path, *, base: float, prefix_path: Path 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, default=Path("scripts", "executor_fixture"))
-    parser.add_argument("--model", type=Path, default=Path(Config().model_pickle_path))
+    parser.add_argument("--model", type=Path, help="Override CHAN_MODEL_PATH from .env for offline replay")
     parser.add_argument("--base", type=float, help="Override the initial trading equity (in USDT) for this replay")
     parser.add_argument("--prefix", type=Path, help="Earlier consecutive fixture-format candles, ending at fixture start")
     parser.add_argument("--examples", action="store_true", help="Print the first mismatch per comparison")
     args = parser.parse_args()
+    try:
+        model_path = args.model if args.model is not None else configured_model()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     if args.base is None:
         _load_dotenv_if_present()
         try:
@@ -147,7 +152,7 @@ if __name__ == "__main__":
             parser.error("Initial virtual pool must be four times the initial trading equity.")
     else:
         base = args.base
-    ledger, checked, mismatches, examples = replay(args.fixture, args.model, base=base, prefix_path=args.prefix)
+    ledger, checked, mismatches, examples = replay(args.fixture, model_path, base=base, prefix_path=args.prefix)
     for field, count in sorted(checked.items()):
         print(f"{field}: {count - mismatches[field]}/{count} matched")
         if args.examples and field in examples:

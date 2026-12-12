@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import requests
 
 
-_PERIOD = 3600
+_PERIOD = 15 * 60
 _RETRY = 60
 
 
