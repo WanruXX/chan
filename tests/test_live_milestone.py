@@ -11,7 +11,7 @@ from chan.static_cell_demo import DEMO_HOST, LIVE_HOST, StaticCellExecutor
 class Venue:
     equity = None
     spot = Decimal(5000)
-    confirmed = False
+    futures = Decimal(4200)
     lose_response = False
 
     def __init__(self):
@@ -24,15 +24,22 @@ class Venue:
         return self.spot
 
     def check_transfer(self, transfer):
-        pass
+        return self.futures if transfer.with_exposure else self.equity
+
+    def futures_balance(self):
+        return self.futures
 
     def submit_transfer(self, transfer):
         self.sent.append(transfer)
         if self.lose_response:
             raise TimeoutError("Lost transfer response")
 
-    def transfer_confirmed(self, transfer):
-        return self.confirmed and transfer in self.sent
+    def settle(self, transfer):
+        self.spot += transfer.to_pool
+        if transfer.with_exposure:
+            self.futures -= transfer.to_pool
+        else:
+            self.equity -= transfer.to_pool
 
 
 @pytest.fixture
@@ -59,12 +66,14 @@ def test_reset_uses_saved_crossing_mark_without_waiting_for_flatness(milestone):
     assert controller.paused
     controller.advance(locally_flat=False, exposure_reconciled=lambda: False)
     assert not venue.sent
-    controller.advance(locally_flat=False, exposure_reconciled=lambda: True)
+    controller.advance(locally_flat=False, now=10, exposure_reconciled=lambda: True)
     transfer, = venue.sent
     assert transfer.to_pool == Decimal(2560)
     assert controller.paused
-    venue.confirmed = True
-    controller.advance(locally_flat=False, exposure_reconciled=lambda: True)
+    venue.settle(transfer)
+    controller.advance(locally_flat=False, now=14, exposure_reconciled=lambda: True)
+    assert controller.paused
+    controller.advance(locally_flat=False, now=15, exposure_reconciled=lambda: True)
     assert not controller.paused
     assert restart().state == MilestoneState(Decimal(1640), Decimal(6560), Decimal(13120), stage=1)
     assert env.read_bytes().startswith(original + b"\r\n")
@@ -77,17 +86,18 @@ def test_unknown_transfer_requires_reconciliation_and_is_not_resubmitted(milesto
     venue.equity = Decimal(4000)
     venue.lose_response = True
     with pytest.raises(TimeoutError):
-        controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
+        controller.advance(locally_flat=True, now=10, exposure_reconciled=lambda: True)
     transfer, = venue.sent
     controller = restart()
-    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
-    assert controller.paused
+    controller.advance(locally_flat=True, now=15, exposure_reconciled=lambda: True)
+    assert not controller.paused and controller.needs_review
+    assert controller.state.base == Decimal(1000)
     assert venue.sent == [transfer]
-    venue.confirmed = True
-    controller.advance(locally_flat=True, exposure_reconciled=lambda: False)
-    assert controller.paused
-    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
-    assert not controller.paused
+    venue.settle(transfer)
+    controller.advance(locally_flat=True, now=20, exposure_reconciled=lambda: False)
+    assert controller.needs_review
+    controller.advance(locally_flat=True, now=25, exposure_reconciled=lambda: True)
+    assert not controller.paused and not controller.needs_review
     assert venue.sent == [transfer]
 
 
@@ -156,11 +166,10 @@ def test_confirmed_refill_persists_pool_debit_once_and_preserves_target(mileston
     assert transfer.to_pool == Decimal(-1620)
     controller = restart()
     assert controller.state.pool == Decimal(6480)
-    controller.advance(locally_flat=True, now=86401)
+    controller.advance(locally_flat=True, now=86405)
     assert controller.paused
-    venue.equity = transfer.base
-    venue.confirmed = True
-    controller.advance(locally_flat=True, now=86402)
+    venue.settle(transfer)
+    controller.advance(locally_flat=True, now=86410)
     controller = restart()
     controller.observe_liquidation(86300)
     assert not controller.paused

@@ -123,11 +123,18 @@ sudo tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 
 Re-run the `tail` command at the start of a new UTC month to follow the new file.
 
-At a milestone Chan keeps existing entries, positions, and exits. New posts
-pause until the full transfer and live orders and positions are reconciled.
-If Gate cannot release enough available collateral or the transfer result is
-uncertain, check the runtime log and Gate. Do not retry the transfer blindly.
-The heartbeat stays quiet while funding is unresolved so prolonged pauses alert.
+At a milestone Chan keeps existing entries, positions, and exits. It waits five
+seconds after the transfer attempt before comparing wallet balances. If funding
+does not match, Chan continues posting at the original base and withholds the
+heartbeat. It rechecks without resending and activates the new base only after
+the wallet changes and live exposure reconcile.
+
+The futures wallet total must move by the exact amount, excluding unrealized
+P&L. If spot is readable both before and after the transfer, its change must
+match too; otherwise Chan can confirm on futures alone. Do not move funds
+manually while an intent is pending. The runtime log records the transfer
+direction and amount and the confirmation mode. If Gate cannot release enough
+available collateral for a milestone, check the runtime log and Gate.
 
 After a crash, check Gate directly. Cancel resting orders, close both Hedge
 legs, and check any unresolved funding transfer before restarting. Keep the
@@ -137,15 +144,19 @@ futures balance rather than resetting to the initial balance.
 Chan checks signed Gate liquidation history for ETH_USDT at 23:55:30 UTC if
 the last post-close futures balance is below 50 USDT. Live marked equity below
 50 USDT also enables the daily check, even if no order close was observed.
+A post-close balance of 5 USDT or less, or live marked equity falling to
+that level, triggers an immediate lookup.
 On restart, the check runs only if the flat balance is below 50 USDT. Events
 from before the first monitored launch are not eligible for automatic recovery. If Gate
 confirms a liquidation, Chan suspends new entries, cancels remaining entries,
 and keeps normal exit management for reconciled surviving Hedge legs. Once
 the entire USDT futures account is flat with a nonnegative balance, Chan can
 transfer the full current stage base from spot, no earlier than the next UTC
-day. Any positive residual stays in futures. Both the
-physical spot balance and virtual pool must cover the full amount. The stage
-and target do not change. If the history lookup fails during trading, Chan
+day. Any positive residual stays in futures. The virtual pool and any readable
+spot balance must cover the full amount. A failed spot read does not by itself
+prevent the transfer attempt. If the refill is not confirmed, Chan keeps
+entries paused and withholds the heartbeat. The stage and target do not change.
+If the history lookup fails during trading, Chan
 withholds new entries while retrying every five minutes. Nonpositive equity
 without a confirmed liquidation also blocks entries, but does not trigger a transfer.
 
@@ -155,6 +166,10 @@ remaining orders and both Hedge legs, futures balance, and any pending transfer
 against the saved checkpoint. Unmatched or remaining exposure blocks the refill.
 Do not send funds or clear the saved checkpoint
 without reconciling it first.
+
+For routine pauses that leave the service running, see the
+[operator controls](../README.md#operator-controls). `resume` clears a manual
+trading pause; `--resume` cancels a scheduled stop.
 
 #### Healthchecks.io heartbeat
 

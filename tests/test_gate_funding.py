@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from requests import HTTPError, Response
+from requests import HTTPError, Response, Timeout
 
 from chan import static_cell_demo
 from chan.config.settings import Config
@@ -24,7 +24,7 @@ class Gate:
         self.liquidations = []
         self.orders = {}
         self.calls = []
-        self.indexed = False
+        self.spot_forbidden = False
         self.transfer = None
 
     def get_futures_account(self):
@@ -37,6 +37,8 @@ class Gate:
     def _private_request(self, method, path, *, params=None, json_body=None):
         self.calls.append((method, path, params))
         if path == "/spot/accounts":
+            if self.spot_forbidden:
+                raise HTTPError("403 Forbidden")
             return [{"currency": "USDT", "available": str(self.spot)}]
         if path == "/futures/usdt/orders":
             return [order.copy() for order in self.orders.values() if order["status"] == "open"]
@@ -56,43 +58,44 @@ class Gate:
             self.spot += amount
             self.futures -= amount
             return {"tx_id": 123}
-        assert path == "/wallet/order_status" and params == {"tx_id": "123"}
-        if not self.indexed:
-            response = Response()
-            response.status_code = 400
-            response._content = json.dumps({"label": "ORDER_NOT_EXISTS"}).encode()
-            raise HTTPError(response=response)
-        return self.transfer
+        pytest.fail(f"Unexpected Gate request: {method} {path}")
 
 
-def test_missing_status_does_not_resend_or_update_pool_even_when_balances_match(tmp_path):
+@pytest.mark.parametrize("spot_before, spot_after", [(True, True), (True, False), (False, True), (False, False)])
+def test_milestone_verifies_futures_and_spot_when_readable(tmp_path, caplog, spot_before, spot_after):
     env = tmp_path / ".env"
     env.touch()
     initial = MilestoneState.initial(Decimal(1000))
     gate = Gate()
+    gate.spot_forbidden = not spot_before
+    caplog.set_level(logging.INFO)
 
     def restart():
         return LiveMilestone(initial, MilestoneStore(env), GateFundingVenue(gate), logging.getLogger(__name__))
 
     controller = restart()
     controller.observe_close(gate.futures)
-    with pytest.raises(RuntimeError, match="ORDER_NOT_EXISTS; balances match"):
-        controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
+    controller.advance(locally_flat=True, now=10, exposure_reconciled=lambda: True)
     controller = restart()
     assert controller.paused
     assert controller.state.pool == Decimal(4000)
     assert controller.state.transfer.tx_id == "123"
-    gate.indexed = True
-    gate.spot -= Decimal(1)
-    with pytest.raises(RuntimeError, match="balances do not match"):
-        controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
+    gate.spot_forbidden = not spot_after
+    controller.advance(locally_flat=True, now=14, exposure_reconciled=lambda: True)
     assert controller.paused
-    gate.spot += Decimal(1)
-    controller.advance(locally_flat=True, exposure_reconciled=lambda: True)
+    if spot_before and spot_after:
+        gate.spot -= Decimal(1)
+        controller.advance(locally_flat=True, now=15, exposure_reconciled=lambda: True)
+        assert not controller.paused and controller.needs_review and controller.state.base == Decimal(1000)
+        gate.spot += Decimal(1)
+    controller.advance(locally_flat=True, now=20, exposure_reconciled=lambda: True)
     controller = restart()
     assert not controller.paused
     assert controller.state.pool == Decimal(6480)
     assert [call[1] for call in gate.calls if call[0] == "POST"] == ["/wallet/transfers"]
+    mode = "spot_and_futures" if spot_before and spot_after else "futures_only"
+    assert f"confirmation={mode}" in caplog.text
+    assert "direction=futures->spot amount=2480 USDT" in caplog.text
 
 
 def test_other_contract_exposure_blocks_flat_confirmation():
@@ -115,13 +118,13 @@ def test_confirmed_liquidation_with_untracked_exposure_blocks_refill(tmp_path, m
     gate = Gate()
     gate.futures = Decimal(0)
     gate.rows = [dict(contract="ETH_USDT", mode="dual_short", size="-1")]
-    gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)]
     initial = MilestoneState.initial(Decimal(1000))
     store = MilestoneStore(env)
     controller = LiveMilestone(initial, store, GateFundingVenue(gate), logging.getLogger(__name__))
     controller.start_liquidation_monitor(86299)
     runner = StaticCellExecutor(gate, None, controller.logger, live=True, milestone=controller)
     runner.on_bar(86040, 100, crossed=False)
+    gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)]
     wall[0] = 86399
     runner.poll()
     state = store.load(initial)
@@ -138,7 +141,7 @@ def test_liquidation_keeps_surviving_hedge_leg_until_normal_exit(tmp_path, monke
     env = tmp_path / ".env"
     env.touch()
     gate = Gate()
-    gate.futures, gate.indexed = Decimal(10), True
+    gate.futures = Decimal(10)
     gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)]
     gate.rows = [dict(contract="ETH_USDT", mode="dual_short", size="-1")]
     logger = logging.getLogger(__name__)
@@ -164,11 +167,91 @@ def test_liquidation_keeps_surviving_hedge_leg_until_normal_exit(tmp_path, monke
     gate.rows.clear()
     exit_order.update(status="finished", left="0")
     runner.poll()
+    assert controller.paused
+    wall[0] += 5
+    runner.poll()
     assert not runner.signals and not controller.paused and gate.futures == Decimal(1010)
 
 
-@pytest.mark.parametrize("residual", [Decimal(0), Decimal("0.4282")])
-def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(tmp_path, monkeypatch, residual):
+@pytest.mark.parametrize("confirmed_liquidation", [False, True])
+def test_partial_hedge_exit_waits_for_all_deadlines_and_reconciles_ioc_timeout(
+    tmp_path, monkeypatch, confirmed_liquidation,
+):
+    wall = [86099]
+    monkeypatch.setattr("chan.live_milestone.time", lambda: wall[0])
+    monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(time=lambda: wall[0], monotonic=lambda: 10.))
+    env = tmp_path / ".env"
+    env.touch()
+    gate = Gate()
+    gate.futures = Decimal(10)
+    gate.rows = [dict(contract="ETH_USDT", mode="dual_long", size="3")]
+    logger = logging.getLogger(__name__)
+    controller = LiveMilestone(MilestoneState.initial(Decimal(1000)), MilestoneStore(env),
+                               GateFundingVenue(gate), logger)
+    controller.start_liquidation_monitor(86299)
+    runner = StaticCellExecutor(gate, None, logger, live=True, milestone=controller)
+    runner.on_bar(86040, 100, crossed=False)
+    wall[0] = 86399
+    gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)] if confirmed_liquidation else []
+    maker = dict(id=30, status="open", size="-1", left="1")
+    first = _Slot(0, dict(id=1, status="finished", size="5", left="0"), Decimal(1), float("inf"),
+                  accounted=Decimal(5), lots=[_Lot(86040, Decimal(5), {}, quoted=True)])
+    second = _Slot(0, dict(id=2, status="finished", size="1", left="0"), Decimal(1), float("inf"),
+                   accounted=Decimal(1), lots=[_Lot(86040, Decimal(1), {}, quoted=True, exit_order=maker)])
+    runner.signals = {86040: _Signal({}, [first], exit_deadline=86160), 86100: _Signal({}, [second])}
+    submissions = []
+    visible = {}
+
+    def submit(size, price, text, *, reduce_only):
+        assert reduce_only and not price
+        submissions.append((size, text))
+        if size == -5:
+            response = Response()
+            response.status_code = 400
+            response._content = b'{"label":"REDUCE_EXCEEDED"}'
+            raise HTTPError(response=response)
+        assert size == -2
+        gate.rows.clear()
+        raise Timeout("IOC result not yet indexed")
+
+    def cancel(order_id):
+        assert order_id == maker["id"]
+        maker.update(status="finished", left="0")
+        gate.rows[0]["size"] = "2"
+        return maker.copy()
+
+    gate.submit_static_cell_order = submit
+    gate.cancel_futures_order = cancel
+    gate.get_futures_order = lambda order_id: maker.copy() if order_id == 30 else visible[order_id].copy()
+    runner.poll()
+    runner.poll()
+    expected = [] if confirmed_liquidation else [-5]
+    assert [size for size, _ in submissions] == expected
+    assert maker["status"] == "open"
+
+    runner.signals[86100].exit_deadline = 86340
+    runner.poll()
+    assert [size for size, _ in submissions] == [*expected, -2]
+    assert runner.signals
+    client_id = submissions[-1][1]
+    def lookup(order_id):
+        if order_id == client_id and not visible:
+            raise Timeout("IOC lookup not yet available")
+        return maker.copy() if order_id == 30 else visible[order_id].copy()
+    gate.get_futures_order = lookup
+    runner.poll()
+    assert [size for size, _ in submissions] == [*expected, -2]
+    assert runner.signals
+    visible[client_id] = dict(id=31, status="finished", size="-2", left="0")
+    runner.poll()
+    assert not runner.signals
+    assert [size for size, _ in submissions] == [*expected, -2]
+
+
+@pytest.mark.parametrize("residual, spot_forbidden", [(Decimal(0), False), (Decimal("0.4282"), True)])
+def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(
+    tmp_path, monkeypatch, caplog, residual, spot_forbidden,
+):
     wall = [86099]
     monkeypatch.setattr("chan.live_milestone.time", lambda: wall[0])
     monkeypatch.setattr(static_cell_demo.time, "time", lambda: wall[0])
@@ -176,8 +259,8 @@ def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(
     env.touch()
     gate = Gate()
     gate.futures = residual
-    gate.indexed = True
-    gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)]
+    gate.spot_forbidden = spot_forbidden
+    caplog.set_level(logging.INFO)
     initial = MilestoneState.initial(Decimal(1000))
     store = MilestoneStore(env)
     logger = logging.getLogger(__name__)
@@ -186,6 +269,7 @@ def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(
     archive = tmp_path / "orders.jsonl"
     runner = StaticCellExecutor(gate, None, logger, archive, live=True, milestone=controller)
     runner.on_bar(86040, 100, crossed=False)
+    gate.liquidations = [dict(contract="ETH_USDT", time=86300, order_id=33)]
     order = dict(id=1, size="-2", status="open", left="2")
     runner.signals[86100] = _Signal({}, [_Slot(0, order, Decimal(1), float("inf"))])
     # Exchange-wide lists are already flat. The order lookup must also show a terminal record.
@@ -223,11 +307,14 @@ def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(
     restarted = _start_live_milestone(gate, logger, initial, env)
     runner = StaticCellExecutor(gate, None, logger, live=True, milestone=restarted)
     wall[0] = 86400
-    gate.indexed = False
+    runner.poll()
+    gate.futures -= Decimal(1000)
+    wall[0] += 5
     runner.poll()
     runner.on_bar(86400, 100, crossed=False, post=lambda: posts.append("unconfirmed"))
     assert restarted.paused and not posts
-    gate.indexed = True
+    gate.futures += Decimal(1000)
+    wall[0] += 5
     runner.poll()
     runner.on_bar(86460, 100, crossed=False, post=lambda: posts.append("confirmed"))
     assert posts == ["confirmed"]
@@ -237,6 +324,9 @@ def test_live_liquidation_reconciles_orders_and_refills_once_after_utc_boundary(
     assert not resumed.paused and resumed.state.pool == Decimal(3000)
     assert (resumed.state.stage, resumed.state.target) == (0, Decimal(8000))
     assert [call[1] for call in gate.calls if call[0] == "POST"] == ["/wallet/transfers"]
+    mode = "futures_only" if spot_forbidden else "spot_and_futures"
+    assert f"confirmation={mode}" in caplog.text
+    assert "direction=spot->futures amount=1000 USDT" in caplog.text
 
 
 def test_daily_liquidation_lookup_uses_last_close_and_runs_between_minutes(tmp_path, monkeypatch):
@@ -282,7 +372,7 @@ def test_low_live_equity_without_close_enables_daily_lookup_and_retries_failure(
     controller = _start_live_milestone(gate, logger, initial, env)
     runner = StaticCellExecutor(gate, None, logger, live=True, milestone=controller)
     runner.poll()
-    gate.futures = Decimal(5)
+    gate.futures = Decimal("5.01")
     posts = []
     runner.on_bar(60, 100, crossed=False, post=lambda: posts.append("low"))
     assert posts == ["low"] and not controller.paused
@@ -292,6 +382,7 @@ def test_low_live_equity_without_close_enables_daily_lookup_and_retries_failure(
     gate.futures = Decimal(0)
     runner.on_bar(120, 100, crossed=False, post=lambda: posts.append("zero"))
     assert posts == ["low"] and controller.state.liquidation_at is None
+    assert sum(path.endswith("/liquidates") for _, path, _ in gate.calls) == 1
     gate.futures = Decimal("49.99")
     gate.liquidations = [dict(contract="ETH_USDT", time=controller.state.liquidation_since, order_id=0)]
     runner.on_bar(180, 100, crossed=False)
@@ -310,7 +401,27 @@ def test_low_live_equity_without_close_enables_daily_lookup_and_retries_failure(
     assert posts == ["low", "after retry"]
 
 
-def test_live_milestone_keeps_orders_and_manages_new_fills_until_gate_reconciles(tmp_path):
+def test_critical_post_close_balance_checks_without_waiting_for_daily_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(static_cell_demo, "time", SimpleNamespace(time=lambda: 43200, monotonic=lambda: 0.))
+    env = tmp_path / ".env"
+    env.touch()
+    gate = Gate()
+    gate.futures = Decimal(1000)
+    logger = logging.getLogger(__name__)
+    controller = _start_live_milestone(gate, logger, MilestoneState.initial(Decimal(1000)), env)
+    runner = StaticCellExecutor(gate, None, logger, live=True, milestone=controller)
+    for order_id, balance, count in [(1, "5.01", 0), (2, "5", 1), (3, "4", 2)]:
+        gate.futures = Decimal(balance)
+        runner._archive_finished(43200, _Slot(0, {"id": order_id}, Decimal(1), float("inf"), accounted=Decimal(1)))
+        runner.poll()
+        runner.poll()
+        assert sum(path.endswith("/liquidates") for _, path, _ in gate.calls) == count
+    assert not controller.paused and gate.transfer is None
+
+
+def test_live_milestone_keeps_orders_and_manages_new_fills_until_gate_reconciles(tmp_path, monkeypatch):
+    wall = [43000]
+    monkeypatch.setattr("chan.live_milestone.time", lambda: wall[0])
     class TradingGate(Gate):
         cfg = Config(gate_leverage=1)
         trades = []
@@ -387,11 +498,20 @@ def test_live_milestone_keeps_orders_and_manages_new_fills_until_gate_reconciles
     assert gate.orders[4]["reduce_only"] and gate.orders[4]["size"] == -1
     assert controller.paused
 
-    gate.indexed = True
-    gate.rows[0]["size"] = "2"
+    wall[0] += 5
     runner.poll()
-    assert controller.paused  # Exact transfer confirmed, but hedge quantity is not reconciled.
+    posted_bases = []
+    runner.on_bar(180, 101, crossed=False, post=lambda: posted_bases.append(controller.state.base))
+    assert posted_bases == [Decimal(1000)]
+    assert not controller.paused and controller.needs_review
+
+    gate.futures -= Decimal(4)
+    gate.rows[0]["size"] = "2"
+    wall[0] += 5
+    runner.poll()
+    assert controller.needs_review  # Balances match, but hedge quantity is not reconciled.
     gate.rows[0]["size"] = "1"
+    wall[0] += 5
     runner.poll()
     assert (controller.state.base, controller.state.pool, controller.state.target, controller.state.stage) == (
         Decimal(1620), Decimal(6480), Decimal(12960), 1,

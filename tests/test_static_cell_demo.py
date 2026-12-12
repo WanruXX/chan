@@ -19,6 +19,51 @@ from chan import static_cell_demo
 from chan.static_cell_demo import DEMO_HOST, StaticCellExecutor, _load_history
 
 
+@pytest.mark.parametrize("cancel_pending", [False, True])
+def test_operator_pause_blocks_entries_but_manages_partial_fills(cancel_pending):
+    order = dict(id=1, size="2", left="2", status="open")
+    orders = []
+
+    def submit(size, price, text, *, reduce_only):
+        orders.append((size, reduce_only))
+        return (order.copy() if not reduce_only else
+                dict(id=2, size=str(size), left=str(abs(size)), status="open"))
+
+    def cancel(order_id):
+        assert cancel_pending and order_id == 1
+        order.update(status="finished")
+        return order.copy()
+
+    gate = SimpleNamespace(
+        cfg=static_cell_demo.Config(gate_leverage=1),
+        _get_contract_spec=lambda: dict(order_size_min="1", order_size_max="100",
+                                        order_price_round="1", quanto_multiplier="1"),
+        get_futures_account=lambda: dict(total="1000", available="1000", unrealised_pnl="0", position_mode="dual"),
+        submit_static_cell_order=submit, cancel_futures_order=cancel,
+        get_futures_order=lambda _: order.copy(),
+        get_contract_order_trades=lambda _: [dict(id="fill", size="1", price="100", create_time=121)],
+    )
+    policy = SimpleNamespace(policy_update_t1=lambda plan, close, filled, **kwargs: {
+        "post_exit": filled, "exit_price": close + 1,
+    })
+    runner = StaticCellExecutor(gate, policy, logging.getLogger(__name__), live=True)
+    plan = dict(is_long=torch.tensor([True]), active=torch.tensor([[True]]),
+                entry_price=torch.tensor([[100.]]), **_sizing(.2))
+    runner.enter(60, plan)
+    runner.operator_entries_paused = True
+    runner.operator_cancel_pending = cancel_pending
+    runner.enter(120, plan)
+    order["left"] = "1"
+    runner.poll()
+    runner.on_bar(120, 100, crossed=False)
+    assert orders == [(Decimal(2), False), (Decimal(-1), True)]
+    slot = runner.signals[60].slots[0]
+    assert slot.accounted == 1 and slot.entry["status"] == ("finished" if cancel_pending else "open")
+    runner.operator_entries_paused = runner.operator_cancel_pending = False
+    runner.enter(180, plan)
+    assert orders[-1] == (Decimal(2), False)
+
+
 @pytest.mark.parametrize("label", ["FUTURES_BALANCE_NOT_ENOUGH", "SIZE_TOO_SMALL", "SIZE_TOO_LARGE", None])
 def test_entry_rejection_does_not_reserve_margin_or_retry(label, caplog):
     submissions = []
@@ -799,7 +844,7 @@ def test_live_fractional_entry_and_fills_are_all_quoted_and_reconciled(monkeypat
             assert params["order"] == 1
             return response([
                 dict(id="a", size="0.2", create_time=121, price="10"),
-                dict(id="b", size="0.4", create_time=121, price="10"),
+                dict(id="b", size="0.5", create_time=121, price="10"),
             ])
         assert method == "POST" and url.endswith("/orders")
         order = json.loads(data)
@@ -818,16 +863,42 @@ def test_live_fractional_entry_and_fills_are_all_quoted_and_reconciled(monkeypat
         "active": torch.tensor([[True]]),
         "entry_price": torch.tensor([[10.]]),
     }
-    runner.enter(0, {**plan, **_sizing(.0009)})
+    runner.enter(0, {**plan, **_sizing(.0004)})
     assert not orders
     runner.enter(60, {**plan, **_sizing(.0065625)})
     runner.poll()
     runner.poll()  # The same entry fills must not be counted twice.
     runner.on_bar(120, 10, crossed=False)
     assert [(order["size"], order["reduce_only"]) for order in orders] == [
-        ("0.6", False), ("-0.2", True), ("-0.4", True),
+        ("0.7", False), ("-0.2", True), ("-0.5", True),
     ]
     assert not runner.signals
+
+
+@pytest.mark.parametrize("price, fractions, available, expected", [
+    (1000., (.375, .375), "1000", [Decimal("0.4")]),
+    (1000., (.375,), "399", []),
+    (1000., (.09, .12), "1000", [Decimal("0.1"), Decimal("0.1")]),
+    (1000., (.25,), "1000", [Decimal("0.3")]),
+])
+def test_fractional_rounding_honors_collateral_and_admission_cap(price, fractions, available, expected):
+    sizes = []
+
+    def submit(size, price, text, *, reduce_only):
+        sizes.append(size)
+        return dict(id=len(sizes), status="open", size=str(size), left=str(size))
+
+    gate = SimpleNamespace(
+        cfg=static_cell_demo.Config(gate_leverage=1),
+        _get_contract_spec=lambda: dict(order_size_min="0.1", order_size_max="100",
+                                        quanto_multiplier="1", order_price_round="1", enable_decimal=True),
+        get_futures_account=lambda: dict(total="1000", available=available, unrealised_pnl="0", position_mode="dual"),
+        submit_static_cell_order=submit,
+    )
+    runner = StaticCellExecutor(gate, None, logging.getLogger(__name__), live=True)
+    runner.enter(60, dict(is_long=torch.tensor([True]), active=torch.ones((1, len(fractions)), dtype=torch.bool),
+                          entry_price=torch.full((1, len(fractions)), price), **_sizing(*fractions)))
+    assert sizes == expected
 
 
 def test_gate_static_cell_hedge_requests(monkeypatch):

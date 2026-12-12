@@ -1,4 +1,4 @@
-"""Interactive, local shutdown control for the systemd runner."""
+"""Local operator control for the systemd runner."""
 
 import json
 import logging
@@ -14,6 +14,13 @@ from requests import RequestException
 SOCKET_PATH = Path("/run/chan-live-trader/shutdown.sock")
 CONFIRM_SECONDS = 120
 CHECK_ERRORS = (RequestException, RuntimeError, ValueError, TypeError, KeyError, ArithmeticError)
+_OPERATOR_ACTIONS = {
+    b"PAUSE_ENTRIES\n": (True, False, None, "New entries paused; existing orders are managed normally."),
+    b"PAUSE_ALL\n": (True, True, None, "New entries paused; pending entry cancellation requested."),
+    b"RESUME_ENTRIES\n": (False, False, None, "Operator trading pause cleared; automatic safeguards still apply."),
+    b"PAUSE_HEARTBEAT\n": (None, None, True, "Heartbeat paused."),
+    b"RESUME_HEARTBEAT\n": (None, None, False, "Heartbeat enabled when the runner is healthy."),
+}
 
 
 def _local_socket() -> socket.socket:
@@ -134,17 +141,10 @@ class ShutdownControl:
                 self.client, _ = self.listener.accept()
             except BlockingIOError:
                 return self.scheduled and self._check_flat(runner)
+            self.client.setblocking(False)
             self._reply = b""
-            self._until = time.monotonic() + (5 if self.scheduled else CONFIRM_SECONDS)
-            if self.scheduled:
-                self._send("SCHEDULED A scheduled stop is already active. Use --resume to restore entries.\n")
-                return False
-            try:
-                self._quoted = _snapshot(runner.api)
-                self._send(_preview(runner.api, self._quoted))
-                self._until = time.monotonic() + CONFIRM_SECONDS
-            except CHECK_ERRORS as exc:
-                self._decline(f"Could not preview Gate exposure: {exc}")
+            self._quoted = None
+            self._until = time.monotonic() + CONFIRM_SECONDS
             return False
 
         if time.monotonic() >= self._until:
@@ -161,23 +161,46 @@ class ShutdownControl:
             self._disconnect()
             return False
         self._reply += chunk
-        prefix = b"UPDATE "
-        if queue_update is not None and (prefix.startswith(self._reply) or self._reply.startswith(prefix)):
-            if len(self._reply) > 16384:
-                self._decline("Model update request is too large.")
-            elif self._reply.endswith(b"\n"):
-                try:
-                    if self.scheduled:
-                        raise RuntimeError("Cancel the scheduled stop before updating the model")
-                    queue_update(Path(json.loads(self._reply[len(prefix):])))
-                except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                    self._decline(f"Model update rejected: {exc}")
-                else:
-                    self._send("DONE Model update queued; check the runtime log for activation or failure.\n")
-                    self._disconnect()
+        if len(self._reply) > 16384:
+            self._decline("Control request is too large.")
             return False
-        commands = (b"YES\n", b"SCHEDULE\n", b"RESUME\n", b"NO\n")
-        if self._reply not in commands and any(command.startswith(self._reply) for command in commands):
+        if not self._reply.endswith(b"\n"):
+            return False
+        if self._reply in _OPERATOR_ACTIONS:
+            pause, cancel, heartbeat, message = _OPERATOR_ACTIONS[self._reply]
+            if pause is not None:
+                runner.operator_entries_paused = pause
+                runner.operator_cancel_pending = cancel
+            if heartbeat is not None:
+                runner.operator_heartbeat_paused = heartbeat
+            self.logger.info("Operator control: %s", message)
+            self._send(f"DONE {message}\n")
+            self._disconnect()
+            return False
+        if self._reply == b"PREVIEW\n":
+            if self.scheduled:
+                self._send("SCHEDULED A scheduled stop is already active. Use --resume to restore entries.\n")
+                self._disconnect()
+                return False
+            try:
+                self._quoted = _snapshot(runner.api)
+                self._send(_preview(runner.api, self._quoted))
+                self._until = time.monotonic() + CONFIRM_SECONDS
+                self._reply = b""
+            except CHECK_ERRORS as exc:
+                self._decline(f"Could not preview Gate exposure: {exc}")
+            return False
+        prefix = b"UPDATE "
+        if queue_update is not None and self._reply.startswith(prefix):
+            try:
+                if self.scheduled:
+                    raise RuntimeError("Cancel the scheduled stop before updating the model")
+                queue_update(Path(json.loads(self._reply[len(prefix):])))
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                self._decline(f"Model update rejected: {exc}")
+            else:
+                self._send("DONE Model update queued; check the runtime log for activation or failure.\n")
+                self._disconnect()
             return False
         if self._reply == b"RESUME\n":
             if not self.scheduled:
@@ -194,7 +217,7 @@ class ShutdownControl:
             self._send("ABORT A scheduled stop is already active. Use --resume first.\n")
             self._disconnect()
             return False
-        if self._reply not in (b"YES\n", b"SCHEDULE\n"):
+        if self._quoted is None or self._reply not in (b"YES\n", b"SCHEDULE\n"):
             self._decline("Shutdown not approved.")
             return False
         try:
@@ -226,20 +249,28 @@ class ShutdownControl:
 
 
 def request_model_update(path: Path, model: Path) -> int:
+    return _request_control(path, b"UPDATE " + json.dumps(str(model)).encode() + b"\n", "model update")
+
+
+def request_operator_action(path: Path, action: str) -> int:
+    return _request_control(path, action.encode("ascii") + b"\n", "operator action")
+
+
+def _request_control(path: Path, payload: bytes, description: str) -> int:
     try:
         with _local_socket() as client:
             client.settimeout(30)
             client.connect(str(path))
-            client.sendall(b"UPDATE " + json.dumps(str(model)).encode() + b"\n")
+            client.sendall(payload)
             with client.makefile(encoding="utf-8") as lines:
                 for line in lines:
                     if line.startswith(("DONE ", "ABORT ")):
                         print(line.split(" ", 1)[1].strip())
                         return int(line.startswith("ABORT "))
     except OSError as exc:
-        print(f"Could not request model update: {exc}")
+        print(f"Could not request {description}: {exc}")
         return 1
-    print("Chan did not acknowledge the model update")
+    print(f"Chan did not acknowledge the {description}")
     return 1
 
 
@@ -249,8 +280,7 @@ def request_shutdown(path: Path = SOCKET_PATH, *, resume: bool = False) -> int:
             if resume:
                 client.settimeout(30)
             client.connect(str(path))
-            if resume:
-                client.sendall(b"RESUME\n")
+            client.sendall(b"RESUME\n" if resume else b"PREVIEW\n")
             with client.makefile(encoding="utf-8") as lines:
                 for line in lines:
                     if line.startswith("SCHEDULED "):

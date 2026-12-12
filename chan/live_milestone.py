@@ -10,11 +10,14 @@ from time import time
 from typing import Protocol
 from uuid import uuid4
 
+from requests import RequestException
+
 from chan.config.runtime import replace_env_file
 
 
 _KEY = "CHAN_V2_MILESTONE_STATE="
 _UTC_DAY = 86400
+_CONFIRM_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -27,7 +30,9 @@ class Transfer:
     spot_before: Decimal | None = None
     tx_id: str | None = None
     with_exposure: bool = False
-    futures_before: Decimal = Decimal(0)
+    futures_before: Decimal | None = None
+    confirm_after: float = 0.
+    confirmation_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,11 +75,16 @@ class MilestoneStore:
         transfer = row.pop("transfer")
         if transfer is not None:
             spot_before = transfer.get("spot_before")
+            futures_before = transfer.get("futures_before", "0")
+            if transfer.get("with_exposure") and "confirm_after" not in transfer:
+                futures_before = None
             transfer = Transfer(
                 transfer["id"], *(Decimal(transfer[k]) for k in ("to_pool", "base", "pool", "target")),
                 spot_before=None if spot_before is None else Decimal(spot_before), tx_id=transfer.get("tx_id"),
                 with_exposure=transfer.get("with_exposure", False),
-                futures_before=Decimal(transfer.get("futures_before", "0")),
+                futures_before=None if futures_before is None else Decimal(futures_before),
+                confirm_after=float(transfer.get("confirm_after", 0)),
+                confirmation_failed=transfer.get("confirmation_failed", False),
             )
         if row.get("milestone_equity") is not None:
             row["milestone_equity"] = Decimal(row["milestone_equity"])
@@ -134,16 +144,16 @@ class MilestoneVenue(Protocol):
         """Return marked equity only when positions and orders are confirmed absent."""
         ...
 
-    def check_transfer(self, transfer: Transfer) -> None:
-        """Check venue collateral before saving a submission intent."""
+    def futures_balance(self) -> Decimal:
+        """Return the futures wallet total, excluding unrealized P&L."""
+        ...
+
+    def check_transfer(self, transfer: Transfer) -> Decimal:
+        """Check venue collateral and return the pre-transfer futures wallet total."""
         ...
 
     def submit_transfer(self, transfer: Transfer) -> str | None:
         """Submit once and return the venue's transaction ID if supplied."""
-        ...
-
-    def transfer_confirmed(self, transfer: Transfer) -> bool:
-        """Verify the exact event, direction and amount, not merely a balance change."""
         ...
 
 
@@ -152,22 +162,30 @@ class LiveMilestone:
         self.store, self.venue, self.logger = store, venue, logger
         self.state = store.load(initial)
         self._checkpoint_failed = False
+        self._next_confirmation_at = 0.
 
     @property
     def paused(self) -> bool:
-        return self.state.draining or self.state.shutdown_reason is not None or self._checkpoint_failed
+        transfer = self.state.transfer
+        trading_old_base = transfer is not None and transfer.with_exposure and transfer.confirmation_failed
+        return (self.state.shutdown_reason is not None or self._checkpoint_failed
+                or (self.state.draining and not trading_old_base))
+
+    @property
+    def needs_review(self) -> bool:
+        return self.state.draining or self.paused
 
     @property
     def cancel_entries(self) -> bool:
         return self.state.liquidation_at is not None or self.state.shutdown_reason is not None
 
-    def check_liquidation_refill(self, spot_available: Decimal) -> bool:
+    def check_liquidation_refill(self, spot_available: Decimal | None) -> bool:
         """Check confirmed spot availability before attempting the full liquidation refill."""
         if self.state.shutdown_reason is not None:
             return False
-        if not spot_available.is_finite() or spot_available < 0:
+        if spot_available is not None and (not spot_available.is_finite() or spot_available < 0):
             raise ValueError("Invalid spot balance for liquidation refill")
-        if min(spot_available, self.state.pool) >= self.state.base:
+        if self.state.pool >= self.state.base and (spot_available is None or spot_available >= self.state.base):
             return True
         self._checkpoint(replace(self.state, shutdown_reason="liquidation_refill_shortfall"))
         self.logger.error("liquidation_refill_shortfall base=%s spot_available=%s virtual_pool=%s; "
@@ -185,7 +203,7 @@ class LiveMilestone:
     def observe_close(self, marked_equity: Decimal) -> None:
         if not marked_equity.is_finite():
             raise ValueError("Invalid marked futures equity for milestone check")
-        if self.paused:
+        if self.state.draining or self.paused:
             return
         if marked_equity <= 0:
             self._checkpoint(replace(self.state, shutdown_reason="nonpositive_futures_equity"))
@@ -238,6 +256,36 @@ class LiveMilestone:
         if self.state.liquidation_reconcile_required:
             self._checkpoint(replace(self.state, liquidation_reconcile_required=False))
 
+    def _spot_snapshot(self, phase: str) -> Decimal | None:
+        try:
+            return self.venue.available_spot()
+        except (RequestException, ValueError, ArithmeticError, KeyError, TypeError) as exc:
+            self.logger.warning("funding_spot_unavailable phase=%s error=%s", phase, exc)
+            return None
+
+    def _confirmation(self, transfer: Transfer) -> str | None:
+        spot = self._spot_snapshot("confirm")
+        futures = self.venue.futures_balance() if transfer.with_exposure else self.venue.flat_equity()
+        expected = None if transfer.futures_before is None else transfer.futures_before - transfer.to_pool
+        if expected is None or futures != expected:
+            if not transfer.confirmation_failed:
+                self.logger.error("funding_futures_mismatch id=%s expected=%s actual=%s", transfer.id, expected, futures)
+            return None
+        if spot is None or transfer.spot_before is None:
+            return "futures_only"
+        expected_spot = transfer.spot_before + transfer.to_pool
+        if spot != expected_spot:
+            if not transfer.confirmation_failed:
+                self.logger.error("funding_spot_mismatch id=%s expected=%s actual=%s", transfer.id, expected_spot, spot)
+            return None
+        return "spot_and_futures"
+
+    def _confirmation_failed(self, transfer: Transfer):
+        if not transfer.confirmation_failed:
+            self._checkpoint(replace(self.state, transfer=replace(transfer, confirmation_failed=True)))
+            self.logger.error("funding_unconfirmed id=%s; heartbeat suppressed; %s; do not resend",
+                              transfer.id, "trading at original base" if transfer.with_exposure else "entries paused")
+
     def advance(self, *, locally_flat: bool, now: int | None = None,
                 exposure_reconciled: Callable[[], bool] | None = None) -> None:
         if (self._checkpoint_failed or self.state.shutdown_reason is not None or self.state.liquidation_reconcile_required
@@ -245,6 +293,7 @@ class LiveMilestone:
             return
         transfer = self.state.transfer
         liquidation = self.state.liquidation_at
+        clock = time() if now is None else now
         with_exposure = liquidation is None and (transfer is None or transfer.with_exposure)
         if with_exposure and transfer is None:
             if exposure_reconciled is None or not exposure_reconciled():
@@ -253,14 +302,14 @@ class LiveMilestone:
             return
         if transfer is None:
             if liquidation is not None:
-                if (int(time()) if now is None else now) < (liquidation // _UTC_DAY + 1) * _UTC_DAY:
+                if clock < (liquidation // _UTC_DAY + 1) * _UTC_DAY:
                     return
                 equity = self.venue.flat_equity()
                 if equity is None:
                     return
                 if not equity.is_finite() or equity < 0:
                     raise RuntimeError("Refill requires a confirmed nonnegative flat futures balance")
-                spot_before = self.venue.available_spot()
+                spot_before = self._spot_snapshot("before")
                 if not self.check_liquidation_refill(spot_before):
                     return
                 base = self.state.base
@@ -274,24 +323,41 @@ class LiveMilestone:
                 base = combined / 5
                 pool = combined - base
                 delta = equity - base
-                spot_before = self.venue.available_spot() if delta else None
+                spot_before = self._spot_snapshot("before") if delta else None
                 transfer = Transfer(uuid4().hex, delta, base, pool, pool + 4 * base, spot_before,
                                     with_exposure=True)
             if transfer.to_pool:
-                self.venue.check_transfer(transfer)
+                futures_before = self.venue.check_transfer(transfer)
+                transfer = replace(transfer, futures_before=futures_before, confirm_after=clock + _CONFIRM_SECONDS)
             self._checkpoint(replace(self.state, transfer=transfer))
             if transfer.to_pool:
-                tx_id = self.venue.submit_transfer(transfer)
-                if tx_id is not None:
-                    transfer = replace(transfer, tx_id=tx_id)
+                direction = "futures->spot" if transfer.to_pool > 0 else "spot->futures"
+                self.logger.info("funding_transfer_submit id=%s direction=%s amount=%s USDT",
+                                 transfer.id, direction, abs(transfer.to_pool))
+                tx_id = None
+                try:
+                    tx_id = self.venue.submit_transfer(transfer)
+                finally:
+                    completed = time() if now is None else now
+                    transfer = replace(transfer, tx_id=tx_id, confirm_after=completed + _CONFIRM_SECONDS)
                     self._checkpoint(replace(self.state, transfer=transfer))
-        if transfer.to_pool and not self.venue.transfer_confirmed(transfer):
-            return
+                return
+        confirmation = "no_transfer"
+        if transfer.to_pool:
+            if clock < max(transfer.confirm_after, self._next_confirmation_at):
+                return
+            self._next_confirmation_at = clock + _CONFIRM_SECONDS
+            try:
+                confirmation = self._confirmation(transfer)
+            except (RequestException, RuntimeError, ValueError, ArithmeticError, KeyError, TypeError):
+                self._confirmation_failed(transfer)
+                raise
+            if confirmation is None:
+                self._confirmation_failed(transfer)
+                return
         if with_exposure:
             if exposure_reconciled is None or not exposure_reconciled():
                 return
-        elif self.venue.flat_equity() != transfer.futures_before + transfer.base:
-            raise RuntimeError("Confirmed funding transfer does not match the flat futures reset balance")
         # Ignore delayed records from the depleted account, including other orders in the same event.
         since = self.state.liquidation_since
         if liquidation is not None and since is not None:
@@ -304,8 +370,8 @@ class LiveMilestone:
             liquidation_order_id=self.state.liquidation_order_id,
         ))
         event = "milestone_reset" if liquidation is None else "liquidation_refill"
-        self.logger.info("%s_confirmed stage=%s base=%s pool=%s target=%s",
-                         event, self.state.stage, transfer.base, transfer.pool, transfer.target)
+        self.logger.info("%s_confirmed stage=%s base=%s pool=%s target=%s confirmation=%s",
+                         event, self.state.stage, transfer.base, transfer.pool, transfer.target, confirmation)
 
     def _checkpoint(self, state: MilestoneState) -> None:
         self._checkpoint_failed = True

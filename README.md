@@ -49,18 +49,22 @@ Missing cases are reported as skipped, not passed.
 The live milestone controller sizes crossing-bar posts against the old base,
 then calculates the 4:1 pool-to-futures split from the saved crossing mark,
 including overshoot. Open positions, resting entries, and exit deadlines carry
-through unchanged. The controller pauses only new posts while it verifies the
-exact transfer, the spot balance change, and the live futures orders and Hedge
-positions. It continues normal fill and exit handling. Gate must have enough
-available collateral for the full transfer; Chan does not flatten, clip the
-amount, or automatically resend an uncertain transfer. The controller stores
-the stage and transfer intent in `CHAN_V2_MILESTONE_STATE` in `.env`.
+through unchanged. The controller briefly pauses new posts while it checks
+funding and continues normal fill and exit handling. If the milestone transfer
+does not reconcile, Chan keeps trading on the old base, withholds the heartbeat,
+and does not send another transfer. It reconciles live orders and Hedge
+positions before activating the new base. Gate must have enough available
+futures collateral for the full transfer; Chan does not flatten or clip it.
+The stage and transfer intent are saved in `CHAN_V2_MILESTONE_STATE` in `.env`.
 
-The Gate funding adapter checks the exact transfer record and verifies both
-balances. A missing status (including `ORDER_NOT_EXISTS`) is unconfirmed,
-even when balances match; Chan does not retry the transfer. With open positions,
-futures equity can move after the crossing mark and is not required to equal
-the new sizing base exactly.
+Chan reads balances before moving funds, then waits five seconds after the
+submission attempt before comparing balance changes. It requires the exact
+futures wallet delta (excluding unrealized P&L) and, when readable before and
+after, the matching spot delta. If spot cannot be read, futures alone can
+confirm funding. A readable spot mismatch is not ignored. Chan logs the
+amount, direction, and whether confirmation was `spot_and_futures` or
+`futures_only`; it does not depend on the transfer-status endpoint. Realized
+P&L or other wallet activity can prevent an exact match.
 The offline replay still applies milestone resets immediately, as
 specified by the historical policy.
 
@@ -71,15 +75,24 @@ account. It resumes the saved funding checkpoint and automatically handles
 milestone transfers, but does not restore open orders or positions after a
 crash. Chan checks signed Gate ETH_USDT liquidation history at 23:55:30 UTC
 only if the last post-close futures balance or live marked equity is below
-50 USDT. On restart, Chan checks only if the flat balance is below 50 USDT.
+50 USDT. A post-close balance of 5 USDT or less, or live marked equity falling
+to that level, triggers an immediate lookup. On restart, Chan checks only if
+the flat balance is below 50 USDT.
 An order closure or low balance alone never authorizes a refill.
 After a confirmed liquidation, Chan refills exactly the current stage base
 no earlier than the next UTC day, and only after all USDT futures orders and
-positions are gone, tracked orders are reconciled, and both spot and the virtual
-pool can fund it. Chan cancels pending entries and continues normal exits for
-surviving Hedge exposure that matches its tracked quantities. A positive
+positions are gone, tracked orders are reconciled, the virtual pool can fund it,
+and any readable spot balance is sufficient. Chan attempts the refill even if
+the spot read fails. Chan cancels pending entries and continues normal exits for
+surviving Hedge exposure that matches its tracked quantities. After a definitive
+taker fallback rejection or a confirmed partial liquidation, Chan reconciles
+the affected leg against Gate. It waits until all remaining lots on that leg
+are due, reconciles and cancels outstanding maker exits, then sends a
+reduce-only taker order for the actual remaining size. If a submission outcome
+is unknown, Chan checks its client order ID before sending another. A positive
 residual stays in futures: Chan transfers the full base, not the difference.
-Unmatched exposure or unresolved funding keeps new entries blocked.
+Unmatched exposure or an unconfirmed refill keeps new entries blocked and the
+heartbeat quiet.
 Chan skips entries that cannot meet Gate's minimum size. A definite Gate
 size or insufficient-futures-balance rejection skips that slot without
 reserving margin or retrying it. An unconfirmed submission is not treated as a
@@ -129,9 +142,10 @@ any new slot that would put the combined entry margin of pending orders and
 filled-but-not-closed contracts above 75% of account equity, summing both sides
 without netting. Each slot reserves its V2 sleeve allocation against the
 lesser of current futures equity and the testnet starting equity; contract
-size is rounded down using the decimal precision of the reported minimum size
-for decimal-enabled contracts (tenths of a contract for ETH_USDT), or to whole
-contracts otherwise. Orders below Gate's minimum are skipped, not rounded up.
+size is rounded to the nearest supported decimal precision for decimal-enabled
+contracts (tenths of a contract for ETH_USDT, with ties rounded up). Whole-contract
+sizes still round down. Orders whose rounded size is below Gate's minimum are
+skipped. A round-up must fit both available collateral and the 75% cap.
 Confirmed
 cancellations and exit fills free capacity; resting exit orders do not count
 as additional exposure. Existing slots are not resized.
@@ -208,7 +222,37 @@ between completed minutes. It updates `CHAN_MODEL_PATH` atomically at activation
 if preparation or persistence fails, the old model remains active. A busy
 account may delay activation indefinitely. The runner needs a control socket.
 
+### Operator controls
+
+Use the running service's local control socket without restarting:
+
+```sh
+chan-live-trader pause --new-entries
+chan-live-trader pause --all
+chan-live-trader resume
+chan-live-trader pause-heartbeat
+chan-live-trader resume-heartbeat
+```
+
+`--new-entries` leaves resting orders to follow their normal deadlines. `--all`
+also cancels resting entry orders (including the unfilled part of a partial
+fill), but does not close positions or cancel their protective exits. Chan
+keeps managing fills and exits in both modes. `resume` clears only the operator
+trading pause; it does not restore canceled orders, bypass funding safeguards,
+or cancel a scheduled stop (`--resume` does that).
+
+Heartbeat controls are independent of trading. `resume-heartbeat` re-enables
+normal pings only while the runner is healthy. These operator settings are
+in-memory and reset on process restart.
+
 ### Manual Gate transfer smoke test
+
+To read production USDT spot and futures balances without sending a transfer
+or placing orders, run from the checkout with the configured Gate credentials:
+
+```powershell
+python -m scripts.gate_check_balances
+```
 
 Run from the checkout. The command previews by default without reading `.env`
 or contacting Gate:
