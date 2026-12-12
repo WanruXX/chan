@@ -214,6 +214,7 @@ marimo/_lsp/
 __marimo__/
 scripts/executor_sample/klines.json
 scripts/static_cell_replay.py
-scripts/executor_fixture/executor_k5_sample.pkl.gz
-scripts/executor_fixture/executor_sample.pkl
-scripts/executor_fixture/klines.json
+scripts/executor_fixture/*
+logs/
+*.pkl
+chan/logs/

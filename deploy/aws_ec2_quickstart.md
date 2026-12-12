@@ -76,6 +76,8 @@ chmod +x setup_ec2_ubuntu.sh
 ./setup_ec2_ubuntu.sh
 ```
 
+Upload the trusted V2 model separately to `~/chan-models` as the service user.
+Set `CHAN_MODEL_PATH` to the absolute path of the uploaded file.
 Create or edit the runtime environment file as the service user. Keep it
 private and writable by `ubuntu` (mode `0600`), and preserve any existing
 `CHAN_V2_MILESTONE_STATE` line:
@@ -84,7 +86,7 @@ private and writable by `ubuntu` (mode `0600`), and preserve any existing
 GATE_API_KEY=your_live_key
 GATE_API_SECRET=your_live_secret
 CHAN_GATE_ENV=live
-CHAN_MODEL_PATH=/opt/chan/chan/models/ETH_policy_v2.pkl
+CHAN_MODEL_PATH=/home/ubuntu/chan-models/ETH_policy_v2.pkl
 CHAN_V2_INITIAL_BASE_USDT=1000
 CHAN_V2_INITIAL_POOL_USDT=4000
 ```

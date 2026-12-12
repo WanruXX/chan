@@ -58,7 +58,7 @@ Create $APP_DIR/.env before starting the service, for example:
 GATE_API_KEY=...
 GATE_API_SECRET=...
 CHAN_GATE_ENV=live
-CHAN_MODEL_PATH=$APP_DIR/chan/models/ETH_policy_v2.pkl
+CHAN_MODEL_PATH=/path/to/chan-models/ETH_policy_v2.pkl
 EOF
 fi
 

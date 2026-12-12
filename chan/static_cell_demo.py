@@ -26,7 +26,7 @@ from chan.gate_funding import GateFundingVenue, futures_is_flat
 from chan.gateio_api import GateIoFuturesRestApi, _load_dotenv_if_present
 from chan.heartbeat import Heartbeat
 from chan.live_milestone import LiveMilestone, MilestoneState, MilestoneStore
-from chan.models.model_loader import load_static_cell_model
+from chan.model_loader import load_static_cell_model
 from chan.shutdown_control import ShutdownControl
 from chan.static_cell_candles import DAY, TIMESTAMP_ORIGIN, decode_candles
 from chan.static_cell_v2_replay import margin_coefficient

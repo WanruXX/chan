@@ -4,6 +4,9 @@ Terminal runner for a Chan FX-driven ETH futures strategy using Gate.io REST API
 
 ## Setup
 
+Chan runs and replays exported V2 policies. Model training and export live in
+the [Jiushu submodule](./jiushu/), not in Chan.
+
 Initialize the Jiushu submodule before running or installing Chan:
 
 ```powershell
@@ -275,6 +278,10 @@ not update the virtual pool checkpoint.
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -q
 ```
+
+To run the optional history-trimming test, set `CHAN_TEST_MODEL_PATH` to an
+absolute path to a trusted V2 policy and keep the local candle fixture in
+`scripts/executor_fixture`. The test does not read the live `.env`.
 
 Gate.io demo tests use `GATE_DEMO_API_KEY` and `GATE_DEMO_API_SECRET`. Write-style demo calls are skipped unless `GATE_DEMO_ENABLE_WRITE_CALLS=1` is set.
 

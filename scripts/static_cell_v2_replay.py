@@ -14,7 +14,7 @@ import torch
 from chan.config.settings import Config
 from chan.config.runtime import configured_model
 from chan.gateio_api import _load_dotenv_if_present
-from chan.models.model_loader import load_static_cell_model
+from chan.model_loader import load_static_cell_model
 from chan.static_cell_candles import DAY, decode_candles
 from chan.static_cell_executor import StaticCellExecutor
 from chan.static_cell_v2_replay import StaticCellV2Replay

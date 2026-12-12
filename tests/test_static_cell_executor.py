@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -9,15 +10,15 @@ from chan.static_cell_executor import StaticCellExecutor
 
 def test_early_history_trim_preserves_live_features():
     from chan.config.settings import Config
-    from chan.models.model_loader import load_static_cell_model
+    from chan.model_loader import load_static_cell_model
     from chan.static_cell_candles import TIMESTAMP_ORIGIN, decode_candles
     from chan.static_cell_stream import HISTORY_RETAIN_BARS, StaticCellStream
 
     root = Path(__file__).resolve().parents[1]
     candles_path = root / "scripts" / "executor_fixture" / "klines.json"
-    model_path = root / "chan" / "models" / "ETH_policy_v2.pkl"
-    if not candles_path.is_file() or not model_path.is_file():
-        pytest.skip("Requires the trusted ETH policy and candle fixture")
+    model_path = os.environ.get("CHAN_TEST_MODEL_PATH")
+    if not candles_path.is_file() or not model_path:
+        pytest.skip("Requires the candle fixture and CHAN_TEST_MODEL_PATH pointing to a trusted V2 policy")
 
     boundary = HISTORY_RETAIN_BARS + 240
     candles = json.loads(candles_path.read_text())[:boundary + 120]
