@@ -85,6 +85,28 @@ from the checkout uses the local source instead of requiring `REPO_URL`.
 These commands are for a fresh install: the local-source installer replaces
 `/opt/chan`, including any existing `.env` and runtime logs there.
 
+The installer runs pip as `ubuntu`, uses a temporary directory under `/var/tmp`
+instead of the smaller `/tmp` mount, and disables pip's download cache. Make
+sure both `/var/tmp` and `/opt/chan` have enough free space for the PyTorch
+download, unpacking, and installation.
+
+If an older installer stopped during dependency installation and already
+created `/opt/chan/.venv`, resume from the `ubuntu` shell without replacing
+`/opt/chan`:
+
+```bash
+(
+  pip_tmp=$(mktemp -d /var/tmp/chan-pip.XXXXXX) || exit
+  trap 'rmdir -- "$pip_tmp"' EXIT
+  TMPDIR="$pip_tmp" /opt/chan/.venv/bin/python -m pip install \
+    --no-cache-dir -r /opt/chan/requirements.txt
+) &&
+  sudo cp /opt/chan/deploy/chan-live-trader.service /etc/systemd/system/chan-live-trader.service &&
+  sudo install -m 755 /opt/chan/deploy/chan-live-trader /opt/chan/.venv/bin/chan-live-trader &&
+  sudo ln -sfn /opt/chan/.venv/bin/chan-live-trader /usr/local/bin/chan-live-trader &&
+  sudo systemctl daemon-reload
+```
+
 Upload the trusted V2 model separately to `~/chan-models` as the service user.
 Set `CHAN_MODEL_PATH` to the absolute path of the uploaded file.
 Create or edit the runtime environment file as the service user. Keep it

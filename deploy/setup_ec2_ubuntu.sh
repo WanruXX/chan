@@ -48,8 +48,14 @@ fi
 
 sudo chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 sudo -u "$APP_USER" python3 -m venv "$APP_DIR/.venv"
-sudo -u "$APP_USER" "$APP_DIR/.venv/bin/pip" install --upgrade pip
-sudo -u "$APP_USER" "$APP_DIR/.venv/bin/pip" install -r "$APP_DIR/requirements.txt"
+(
+  pip_tmp="$(sudo -u "$APP_USER" mktemp -d /var/tmp/chan-pip.XXXXXX)"
+  trap 'sudo -u "$APP_USER" rmdir -- "$pip_tmp"' EXIT
+  sudo -u "$APP_USER" env TMPDIR="$pip_tmp" \
+    "$APP_DIR/.venv/bin/python" -m pip install --no-cache-dir --upgrade pip
+  sudo -u "$APP_USER" env TMPDIR="$pip_tmp" \
+    "$APP_DIR/.venv/bin/python" -m pip install --no-cache-dir -r "$APP_DIR/requirements.txt"
+)
 
 if [ ! -f "$APP_DIR/.env" ]; then
   cat <<EOF
