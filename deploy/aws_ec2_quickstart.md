@@ -42,7 +42,7 @@ ssh -i "C:\Users\YOUR_USER\Downloads\your-key.pem" ubuntu@YOUR_EC2_PUBLIC_IP
 Example:
 
 ```powershell
-ssh -i "C:\Users\15357\Downloads\myawskey.pem" ubuntu@56.228.8.46
+ssh -i "C:\Users\15357\.ssh\myjiushuserver_key.pem" ubuntu@51.21.159.15
 ```
 
 For Ubuntu AMIs, the username is usually `ubuntu`.
@@ -50,14 +50,14 @@ For Ubuntu AMIs, the username is usually `ubuntu`.
 If Windows complains about key permissions, run:
 
 ```powershell
-icacls "C:\Users\15357\Downloads\myawskey.pem" /inheritance:r
-icacls "C:\Users\15357\Downloads\myawskey.pem" /grant:r "$($env:USERNAME):(R)"
+icacls "C:\Users\15357\.ssh\myjiushuserver_key.pem" /inheritance:r
+icacls "C:\Users\15357\.ssh\myjiushuserver_key.pem" /grant:r "$($env:USERNAME):(R)"
 ```
 
 For connection debugging:
 
 ```powershell
-ssh -vvv -i "C:\Users\15357\Downloads\myawskey.pem" ubuntu@56.228.8.46
+ssh -vvv -i "C:\Users\15357\Downloads\myawskey.pem" ubuntu@51.21.159.15
 ```
 
 Common meanings:
