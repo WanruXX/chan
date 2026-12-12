@@ -175,7 +175,7 @@ always deliberate:
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl start chan-live-trader
-sudo journalctl -u chan-live-trader -n 50 --no-pager
+sudo journalctl -u chan-live-trader --since "2 minutes ago" --no-pager
 sudo tail -F "/opt/chan/chan/logs/runtime-$(date -u +%Y-%m).log"
 ```
 
@@ -305,6 +305,51 @@ manage positions left behind by a previous process.
 For testnet instead, use `--static-cell-demo` with `GATE_DEMO_API_KEY` and
 `GATE_DEMO_API_SECRET`. Finished slots are archived separately by mode:
 `chan/logs/live_finished_orders.jsonl` and `chan/logs/demo_finished_orders.jsonl`.
+
+## Deploying a Pulled Revision
+
+The service runs from `/opt/chan`, not `~/chan-src`. Pulling updates the
+checkout but does not deploy them. If Chan is running, use the supervised
+shutdown procedure above and wait for it to stop. After a crash, verify
+open orders and positions directly in Gate before restarting.
+
+On the instance, run as `ubuntu`:
+
+```bash
+(
+  set -e -o pipefail
+  cd ~/chan-src
+  git pull --ff-only
+  git submodule update --init --recursive
+  git ls-files --recurse-submodules -z |
+    rsync -a --from0 --files-from=- \
+      --exclude='/.env' --exclude='/.venv/***' \
+      --exclude='/chan/logs/***' --exclude='/logs/***' \
+      ./ /opt/chan/
+)
+```
+
+This copies tracked files, including Jiushu, without deleting anything from
+the installation. It preserves `/opt/chan/.env` and its funding checkpoint,
+the virtual environment, runtime logs, and the separately uploaded model.
+If the release requires removing an obsolete installed file, follow that
+release's migration instructions. Do not rerun the fresh-install script to
+deploy an update.
+
+If dependencies changed, install the updated requirements into the existing
+virtual environment before starting. If the service unit changed, copy it
+from `/opt/chan/deploy` into `/etc/systemd/system` and run
+`sudo systemctl daemon-reload`. Neither step is needed for a code-only update.
+
+When ready to supervise live trading, start the installed revision and check
+the journal for the warmup-complete message:
+
+```bash
+sudo systemctl start chan-live-trader
+sudo journalctl -u chan-live-trader -n 50 -f
+```
+
+Press **Ctrl+C** to exit the journal view; Chan keeps running.
 
 ## Do You Need To Keep SSH Open?
 
